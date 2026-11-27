@@ -24,3 +24,9 @@ part after the `#`.
 It sends what Search's own rules send: a link from another app, and a link
 a page opens in a new tab from a page in another space. A link followed in
 its own tab, and an address typed, stay where they are.
+
+## A small window
+
+A link from another app that a text sends to a space opens as a tab in that space's window.
+With `little` as one of the parts after the `#` (`https://example.com/login#space=work&little`)
+it opens in a small window instead, in that space and its profile.

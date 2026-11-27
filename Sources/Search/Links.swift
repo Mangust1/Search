@@ -463,7 +463,15 @@ final class Links: NSObject, NSApplicationDelegate {
     private static func little(_ url: URL, sender: String?, pid: pid_t?) -> Bool {
         let prefs = Shared.prefs
         // A site sent to a space opens there, with that space's sign-ins.
-        if SpaceRoutes.space(for: url) != nil { return false }
+        if let space = SpaceRoutes.space(for: url) {
+            // Fork: unless the link asks for a small window ("little" in the
+            // part after the #, as `asl` puts on a sign-in page): then a small
+            // window, in that space and its profile.
+            guard asksLittle(url) else { return false }
+            keepWindowsAway()
+            LittleWindow.show(url, for: Browsers.frontBrowser, space: space.id)
+            return true
+        }
         if prefs.linksFindTabs, goToOpen(url) { return true }
         if asksSpace(for: url) {
             keepWindowsAway()
@@ -473,6 +481,12 @@ final class Links: NSObject, NSApplicationDelegate {
         guard prefs.littleLinks else { return false }
         openLittle(url)
         return true
+    }
+
+    /// Fork: "#space=work&little", or "#little": one of the fragment's parts
+    /// is the word.
+    static func asksLittle(_ url: URL) -> Bool {
+        url.fragment?.split(separator: "&").contains("little") == true
     }
 
     /// Which space a web address opens in, asked before anything loads, for
