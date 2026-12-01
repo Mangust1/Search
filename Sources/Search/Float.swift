@@ -229,9 +229,10 @@ final class Float {
             uncover()
         }
 
-        ticker = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        ticker = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                // Gone without drop(), the timer would otherwise tick forever.
+                guard let self else { return timer.invalidate() }
 
                 // A window that no longer holds the page has nothing to show
                 // and no reason to exist. Something else took the page back —
@@ -920,7 +921,7 @@ final class Float {
             tuck.image = glyph("plus", 11)
             hideTransport(true)
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.18
+                context.duration = Motion.reduced ? 0 : 0.18
                 window.animator().setFrame(target, display: false)
             }
         }
@@ -933,7 +934,7 @@ final class Float {
             tuck.image = glyph("minus", 11)
             hideTransport(false)
             NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.18
+                context.duration = Motion.reduced ? 0 : 0.18
                 window.animator().setFrame(home, display: false)
             }, completionHandler: {
                 window.minSize = min
@@ -978,11 +979,13 @@ final class Float {
     }
 }
 
-/// Sites with a player worth following into the little window.
+/// Sites people go to to watch, where the site card offers Don't Float
+/// Videos Here even before anything plays (SiteCard's `grounded`).
 ///
-/// Anywhere else, a playing video is as likely to be a background as a film,
-/// and the difference isn't something a script can tell from the outside. So
-/// the list is of places people go to watch, and the shortcut covers the rest.
+/// It no longer decides what floats on its own: Isolate.real does, on any
+/// site, by the video itself (heard, big enough, longer than a loop, not a
+/// preview). Only these sites' videos floated before, and Video.js, Plyr or
+/// a broadcaster's own player stayed in their tab (idea 1248).
 enum Players {
     /// A host suffix, and for a few shops that also stream, the path that
     /// separates the film from the product page.
@@ -1361,7 +1364,10 @@ enum Isolate {
         sheet.id = 'office-float';
         (document.head || document.documentElement).appendChild(sheet);
       }
-      sheet.textContent = [
+      // The sheet, for the video laid out at `size` with its picture at
+      // `shown` in it: again each time the little window has been resized
+      // (see refit).
+      function dress(size, shown) { return [
         'html.office-floating, html.office-floating body {',
         'background:#000 !important; overflow:hidden !important; margin:0 !important}',
         'html.office-floating body > * { visibility:hidden !important }',
@@ -1446,7 +1452,8 @@ enum Isolate {
         'object-fit:contain !important; opacity:1 !important; transform:none !important;',
         'z-index:2147483647 !important; pointer-events:none !important}',
         'html:not(.office-floating) #office-float-art { display:none !important}'
-      ].join('');
+      ].join(''); }
+      sheet.textContent = dress(size, shown);
       document.documentElement.classList.add('office-floating');
 
       // The mark has to be defended.
@@ -1492,9 +1499,44 @@ enum Isolate {
       // Media events don't bubble: caught on the way down.
       document.addEventListener('playing', remark, true);
       window.__officeFloatWatch = setInterval(remark, 2000);
+
+      // Scaled, the video kept the size it had in its tab, and that is the
+      // size a player sees: hls.js, dash.js, Shaka and Bitmovin choose a
+      // stream's quality from the video's own size (clientWidth × the
+      // screen's scale) and measure it again on a resize or as a
+      // ResizeObserver says. F1 TV's dropped in a small window and stayed
+      // low with the window made nearly the screen's size (idea 1413). So
+      // once the window has kept still for a moment, the video is laid out
+      // at the size it is seen at, the scale back to 1, and the page told.
+      // Not on each step of a resize: every one would be a relayout, and
+      // the picture redrawn at the new size a moment after the rest.
+      var fitting = null;
+      var refit = function () {
+        clearTimeout(fitting);
+        fitting = setTimeout(function () {
+          fitting = null;
+          if (!document.documentElement.classList.contains('office-floating')) return;
+          if (!size[0] || !size[1] || !shown[0] || !shown[1] || !innerWidth || !innerHeight) return;
+          var by = Math.min(innerWidth / shown[0], innerHeight / shown[1]);
+          if (!(by > 0) || Math.abs(by - 1) * Math.max(size[0], size[1]) < 2) return;
+          size = [size[0] * by, size[1] * by];
+          shown = [shown[0] * by, shown[1] * by];
+          var now = document.getElementById('office-float');
+          if (now) now.textContent = dress(size, shown);
+          // Players that measure on the window's resize, measured before
+          // this: once more, at the new size.
+          dispatchEvent(new Event('resize'));
+        }, 400);
+      };
+      if (size[0] && size[1]) {
+        addEventListener('resize', refit);
+        refit();
+      }
       window.__officeFloatUnwatch = function () {
         changes.disconnect();
         clearTimeout(queued);
+        clearTimeout(fitting);
+        removeEventListener('resize', refit);
         document.removeEventListener('playing', remark, true);
         window.__officeFloatUnwatch = null;
       };

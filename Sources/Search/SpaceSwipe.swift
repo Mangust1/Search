@@ -27,10 +27,9 @@ final class SpaceSwipe {
     /// The glide after a swipe that was taken, which is taken too.
     private var gliding = false
     private var gathered = CGSize.zero
-    /// When the wheel last turned over the bar, whether a space came of it
-    /// or not. A spin of the wheel is a run of notches close together, and
-    /// it brings one space: the next waits for the wheel to have rested.
-    private var notched = Date.distantPast
+    /// A mouse's wheel over the tabs, as steps between spaces: each notch
+    /// one, however quickly they come (SpaceWheel.swift).
+    private var wheel = WheelSteps()
     /// Until when a new gesture is let go by: the hand that just brought a
     /// space is often still moving, and its next stroke would take one more.
     private var resting = Date.distantPast
@@ -91,7 +90,9 @@ final class SpaceSwipe {
             MainActor.assumeIsolated { SpaceSwipe.shared.pressed(event) } ? nil : event
         }
         // ⌃1–⌃9 go on from the space on its way in (Browser.goToSpace).
-        interrupts = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { event in
+        interrupts = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .tabletProximity]) { event in
+            MainActor.assumeIsolated { PenPan.note(event) }
+            if event.type == .tabletProximity { return event }
             if event.type != .keyDown || !event.modifierFlags.contains(.control) {
                 MainActor.assumeIsolated { SpaceSwipe.shared.interrupted() }
             }
@@ -100,6 +101,7 @@ final class SpaceSwipe {
         // The pointer setting off once the rows stand still: the hand is
         // going for a tab, not on to another space (landSoon).
         pointer = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { event in
+            MainActor.assumeIsolated { PenPan.note(event) }
             if abs(event.deltaX) + abs(event.deltaY) > 2 {
                 MainActor.assumeIsolated { SpaceSwipe.shared.reached() }
             }
@@ -147,7 +149,7 @@ final class SpaceSwipe {
     /// One space on (1) or back (-1), from a button or a swipe over the tabs.
     private func go(_ step: Int, _ event: NSEvent) -> Bool {
         guard let browser = Browsers.browser(for: window(of: event)), !browser.isPopup, browser.prefs.usesSpaces,
-              !browser.folded || browser.peeking, overTabs(event, in: browser) else { return false }
+              !browser.folded || browser.peeking, overTabs(event, in: browser), !overEditing(event) else { return false }
         self.browser = browser
         let here = shown(browser)
         let target = here + step
@@ -163,9 +165,18 @@ final class SpaceSwipe {
     /// space past the last one, but not while there is only one space. Spaces
     /// just turned on, a stroke over the tabs brought a nameless card that
     /// looked like a second space nobody made; New Space… still opens it.
-    private func furthest(_ browser: Browser) -> Int {
-        browser.spaces.count > 1 || browser.makingSpace ? browser.spaces.count : browser.spaces.count - 1
+    /// A stroke of the fingers (`stroke`) does reach it with one space, but
+    /// only a long, deliberate one (ended, alone): with no way past the one
+    /// space, the swipe Settings offers for spaces sprang back and seemed
+    /// broken (#1610). A wheel's notch or a mouse's button has no length to
+    /// tell a stray one by, and stays short of it.
+    private func furthest(_ browser: Browser, stroke: Bool = false) -> Int {
+        browser.spaces.count > 1 || browser.makingSpace || stroke ? browser.spaces.count : browser.spaces.count - 1
     }
+
+    /// How many times `enough` a stroke takes to bring the card for a new
+    /// space: twice past the last of several, three times past the only one.
+    static func toCard(alone: Bool) -> CGFloat { alone ? 3 : 2 }
 
     /// With profiles in one window, past this window's first space or its
     /// last: the space of the profile that comes before or after.
@@ -377,6 +388,16 @@ final class SpaceSwipe {
         return point.y > window.frame.height - Metrics.strip
     }
 
+    /// Over the field being typed in, the address in the column or a tab's
+    /// name: a long one is moved along with two fingers, sideways as a space
+    /// is gone to, so it keeps them. The window's field editor tells which
+    /// field it is; a page's own fields are under the page, not the tabs.
+    private func overEditing(_ event: NSEvent) -> Bool {
+        guard let window = window(of: event), let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
+              let field = editor.delegate as? NSTextField, field.window === window else { return false }
+        return field.convert(field.bounds, to: nil).contains(point(of: event))
+    }
+
     /// The bench's way in (Bench "spacestroke"): a trackpad's scroll
     /// events, made up off any window, read as the monitor reads the real
     /// ones, told which window they are over and where.
@@ -393,24 +414,29 @@ final class SpaceSwipe {
     private func takes(_ event: NSEvent) -> Bool {
         // The window the fingers are over, at the start of a gesture or a
         // turn of the wheel; the rest of a gesture stays with it.
-        if event.phase == .began || !event.hasPreciseScrollingDeltas, let over = Browsers.browser(for: window(of: event)) {
+        let wheeled = WheelSteps.isWheel(precise: event.hasPreciseScrollingDeltas, phase: event.phase, momentum: event.momentumPhase)
+        if event.phase == .began || wheeled, let over = Browsers.browser(for: window(of: event)) {
             browser = over
         }
         guard let browser, browser.prefs.usesSpaces, !browser.folded || browser.peeking else { return false }
         // A mouse wheel over the tabs: a notch along the spaces' axis — up or down
         // in the bar, sideways in the column — brings one space. In the column
         // only a notch more sideways than up or down: scrolling the tabs is
-        // never taken for it.
-        if !event.hasPreciseScrollingDeltas {
-            let dx = event.scrollingDeltaX, dy = event.scrollingDeltaY
-            let step = browser.prefs.sidebar ? (abs(dx) > abs(dy) ? dx : 0) : dy
-            guard step != 0, overTabs(event, in: browser) else { return false }
-            let now = Date()
-            let rested = now.timeIntervalSince(notched) > 0.3 && now > resting
-            notched = now
-            guard rested else { return true }
+        // never taken for it. A sideways notch brings the space two fingers
+        // swiping the same way would: a wheel turned that way sends the
+        // opposite sign to their stroke's, so its dx is read the other way.
+        // Every notch one space, turned however quickly, and a wheel its
+        // driver smooths into points (Logi Options+) the same (WheelSteps):
+        // a spin used to bring one, and then wait for the wheel to rest.
+        if wheeled {
+            // A pen's pan carries the spaces the way it carries the page (PenPan).
+            let pen = PenPan.isPen(event)
+            let along = WheelSteps.along(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, sidebar: browser.prefs.sidebar, pen: pen)
+            guard along != 0, overTabs(event, in: browser), !overEditing(event) else { return false }
+            let step = wheel.feed(along, notched: !event.hasPreciseScrollingDeltas, pen: pen, at: CACurrentMediaTime())
+            guard step != 0 else { return true }
             let here = shown(browser)
-            let target = here + (step < 0 ? 1 : -1)
+            let target = here + step
             if let other = beyond(browser, target) {
                 leave(browser, for: other, step: target - here)
             } else if target >= 0, target <= furthest(browser) {
@@ -433,8 +459,9 @@ final class SpaceSwipe {
             fingersDown = true
             gliding = false
             ignoring = false
-            // Only a gesture that starts over the tabs.
-            guard overTabs(event, in: browser) else {
+            // Only a gesture that starts over the tabs, and not over a field
+            // being typed in: there it moves along the text (RoomyField).
+            guard overTabs(event, in: browser), !overEditing(event) else {
                 tracking = false
                 return false
             }
@@ -554,9 +581,10 @@ final class SpaceSwipe {
         // as the fingers let go. Only the distance counted, and a quick
         // stroke, over before it had gone far, snapped back as if not made.
         let flick = abs(travel) >= 12 && abs(speed) > 400 && (speed < 0) == (travel < 0)
-        // The card for a new space takes a longer stroke, and no flick.
+        // The card for a new space takes a longer stroke, and no flick;
+        // longer still past the only space (furthest).
         let far = toCard(travel, in: browser)
-            ? abs(travel) >= 2 * SpaceSwipe.enough(for: browser)
+            ? abs(travel) >= SpaceSwipe.toCard(alone: browser.spaces.count == 1) * SpaceSwipe.enough(for: browser)
             : abs(travel) >= SpaceSwipe.enough(for: browser) || flick
         // Fingers to the left, or up, bring what is next.
         let target = cancelled || !far ? here : here + (travel < 0 ? 1 : -1)
@@ -564,7 +592,7 @@ final class SpaceSwipe {
             leave(browser, for: other, step: target - here)
             return
         }
-        guard target != here, target >= 0, target <= furthest(browser) else {
+        guard target != here, target >= 0, target <= furthest(browser, stroke: true) else {
             // Back where they were: the space on screen, or on its way in.
             if let coming = browser.spaceComing, !browser.makingSpace, !Motion.reduced {
                 letGoSpeed = speed
@@ -586,7 +614,7 @@ final class SpaceSwipe {
     /// card for a new space they go heavily, for it not to come by chance.
     private func resisted(_ travel: CGFloat, in browser: Browser) -> CGFloat {
         let here = shown(browser)
-        let blocked = (travel > 0 && here == 0 && browser.profileBeyond(-1) == nil) || (travel < 0 && here >= furthest(browser))
+        let blocked = (travel > 0 && here == 0 && browser.profileBeyond(-1) == nil) || (travel < 0 && here >= furthest(browser, stroke: true))
         return blocked ? travel / 4 : toCard(travel, in: browser) ? travel * 0.6 : travel
     }
 
@@ -627,7 +655,12 @@ final class SpaceSwipe {
         }
         // From the space the column shows, taken first.
         land(browser)
-        carry(browser, to: away * width) {
+        // Carried there a frame at a time, as a space's rows are (bring):
+        // carried as one animation to their end, the last space's rows took
+        // where they stop for the place they park, out of sight four pages
+        // on, and were animated there, passing back across the column, whole,
+        // as the card came in.
+        let arrived = {
             var still = Transaction()
             still.disablesAnimations = true
             withTransaction(still) {
@@ -640,6 +673,8 @@ final class SpaceSwipe {
                 browser.spaceSwipe = 0
             }
         }
+        if Motion.reduced { return arrived() }
+        SwipeGlide.start(browser, to: away * width, speed: letGoSpeed, done: arrived)
     }
 }
 

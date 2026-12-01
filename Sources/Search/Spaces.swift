@@ -123,7 +123,7 @@ enum Spaces {
     /// made on the spot if there is no list yet. The first space is the
     /// profile's home, not necessarily the leftmost one: it can be moved.
     static func read() -> [Space] {
-        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Space].self, from: $0) } ?? []
+        let saved = saved()
         guard !saved.isEmpty else { return [Space.first()] }
         var foundHome = false
         var spaces = saved.compactMap { space -> Space? in
@@ -152,11 +152,23 @@ enum Spaces {
     /// One profile's spaces in their saved order: what a window of that
     /// profile shows, and all it shows.
     static func read(profile: UUID) -> [Space] {
-        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Space].self, from: $0) } ?? []
+        let saved = saved()
         let mine = read().filter { $0.profileID == profile }
         guard !keepsOrder(in: saved) else { return mine }
         let home = home(of: profile, or: mine.first?.id)
         return mine.filter { $0.id == home } + mine.filter { $0.id != home }
+    }
+
+    /// spaces.json as it is. One that is there but doesn't read is not no
+    /// spaces (idea 1458): read as none, every space but the first was gone
+    /// from every window, the next write of the list made that so for
+    /// good, and sync carried it to every device. It is set aside and the
+    /// newest copy kept that reads (Backups) put back in its place.
+    private static func saved() -> [Space] {
+        guard let data = try? Data(contentsOf: file) else { return [] }
+        if let list = try? JSONDecoder().decode([Space].self, from: data) { return list }
+        let kept = Store.recover(file) { (try? JSONDecoder().decode([Space].self, from: $0)) != nil }
+        return kept.flatMap { try? JSONDecoder().decode([Space].self, from: $0) } ?? []
     }
 
     /// Whether a spaces.json carries the user's order. A move made now marks
@@ -185,7 +197,8 @@ enum Spaces {
     static func write(_ spaces: [Space]) {
         guard let data = try? JSONEncoder().encode(spaces) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: file, options: .atomic)
+        Backups.before(replacing: file, with: data.count)
+        if (try? data.write(to: file, options: .atomic)) != nil { Backups.wrote(file, data) }
         MainActor.assumeIsolated { known = Dictionary(spaces.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }) }
         // Every window's list follows (see Browser.init).
         NotificationCenter.default.post(name: changed, object: spaces)
@@ -326,6 +339,8 @@ enum Spaces {
     /// it go: a space's own, or a profile's (see Profiles.delete).
     /// `store`: nil for one never opened this run, removed by its id alone.
     @MainActor static func eraseStore(_ store: WKWebsiteDataStore?, id: UUID) {
+        // Its saved session cookies, by id: the store may never have been opened.
+        SessionCookies.forget(identifier: id)
         if let store {
             guard store !== Store.websites else { return }
             Browsers.all.first?.forgetDownloads(of: store)
@@ -345,7 +360,15 @@ enum Spaces {
 
     /// Every store of a deleted space that is still there, tried again.
     @MainActor static func sweep() {
-        for text in Store.settings.stringArray(forKey: "spaces.erasing") ?? [] {
+        let pending = Store.settings.stringArray(forKey: "spaces.erasing") ?? []
+        guard !pending.isEmpty else { return }
+        // WebKit's removal answers on its main run loop, which only its own
+        // objects set up: asked first thing in a run — a deleted profile's
+        // store never opened, or what the last run left at launch — it
+        // crashed the app (EXC_BAD_ACCESS in RunLoop::dispatch). A store
+        // kept in memory only sets it up, and writes nothing.
+        _ = WKWebsiteDataStore.nonPersistent()
+        for text in pending {
             guard let id = UUID(uuidString: text) else { continue }
             Task { @MainActor in
                 do { try await WKWebsiteDataStore.remove(forIdentifier: id) } catch {
@@ -383,17 +406,24 @@ struct Parked {
         }
         let front = splits.first { pair in active.map(pair.tabs.contains) ?? false }?.left ?? active
         let kept = groupsOn ? (groups ?? []) : []
-        var shown: [DrawnGroup] = []
-        var inGroups = Set<UUID>()
-        for group in kept {
-            let members = tabs.filter { $0.pin == nil && $0.groupID == group.id && stands($0) }
-            // A group lasts as long as its tabs (see removeEmptyGroup).
-            guard !members.isEmpty else { continue }
-            inGroups.insert(group.id)
-            shown.append(DrawnGroup(group: group, tabs: group.collapsed ? members.filter { $0.id == front } : members))
+        // One walk of the row, each tab into its group or among the loose:
+        // walked once for each group, a long row in many groups was walked
+        // a dozen times every time the map was drawn.
+        let keptIDs = Set(kept.map(\.id))
+        var members: [UUID: [Tab]] = [:]
+        var loose: [Tab] = []
+        for tab in tabs where tab.pin == nil && stands(tab) {
+            if let id = tab.groupID, keptIDs.contains(id) {
+                members[id, default: []].append(tab)
+            } else {
+                loose.append(tab)
+            }
         }
-        let loose = tabs.filter { tab in
-            tab.pin == nil && stands(tab) && !(tab.groupID.map(inGroups.contains) ?? false)
+        var shown: [DrawnGroup] = []
+        for group in kept {
+            // A group lasts as long as its tabs (see removeEmptyGroup).
+            guard let inside = members[group.id], !inside.isEmpty else { continue }
+            shown.append(DrawnGroup(group: group, tabs: group.collapsed ? inside.filter { $0.id == front } : inside))
         }
         return (shown, loose)
     }
@@ -794,7 +824,9 @@ extension Browser {
     /// the profile can go, its home included, as in Arc: the next one in
     /// the order becomes the home, signed in where it was. A space signed
     /// in with the others has no store of its own, so nothing is erased.
-    func deleteSpace(_ id: UUID) {
+    /// `bySync`: deleted on another device (Sync, ICloudSync), not by you
+    /// here; its tabs are kept longer (Backups.Going).
+    func deleteSpace(_ id: UUID, bySync: Bool = false) {
         guard canDeleteSpace(id) else { return }
         // Asked before the list changes: whether its store is its own or
         // the profile's, which stays.
@@ -816,7 +848,7 @@ extension Browser {
         if id == Space.firstID {
             Session.write(now: true, space: id, Session.Shape(tabs: [], active: 0))
         } else {
-            Session.erase(space: id)
+            Session.erase(space: id, bySync ? .bySync : .byYou)
         }
         // Gone from the other windows too: their rows there, and the space
         // itself if one was showing it (the list's change moves it).
@@ -1005,10 +1037,11 @@ struct SpaceButtons: View {
     var body: some View {
         if SpaceButtons.count(browser.prefs, browser.spaces) > 0 {
             let layout = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
+            let numbers = browser.spaceShortcutNumbers
             layout {
                 ForEach(Array(browser.spaces.enumerated()), id: \.element.id) { index, space in
                     SpaceButton(browser: browser, space: space, index: index, current: space.id == (browser.spaceHeading ?? browser.spaceID),
-                                squeezes: squeezes)
+                                squeezes: squeezes, number: numbers[space.id])
                 }
             }
         }
@@ -1022,28 +1055,37 @@ private struct SpaceButton: View {
     let index: Int
     let current: Bool
     var squeezes = false
+    /// Its ⌃ number, while the spaces' key is held (idea 1451).
+    var number: Int? = nil
     @State private var hovering = false
 
     var body: some View {
         Button {
             if current { SpaceMenu.show(for: browser) } else { browser.goToSpace(space.id) }
         } label: {
-            SpaceIcon(name: space.name, symbol: space.symbol, size: 11)
-                // Its colour only while it's the one on screen: the others
-                // all grey alike, coloured or not, so a coloured space's
-                // button didn't read as the one you're in.
-                // Hovered and at rest as the doors beside it are (Door, idea 1034).
-                .foregroundStyle(current ? (space.tint ?? Palette.ink) : hovering ? Palette.ink.opacity(0.7) : greys.muted)
-                .opacity(current || hovering ? 1 : 0.75)
-                .frame(minWidth: squeezes ? 20 : 26, idealWidth: 26, maxWidth: 26, minHeight: 26, maxHeight: 26)
-                .background(
-                    // The one on screen on a wash, of its colour if it has one.
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(current
-                              ? (space.tint.map { $0.opacity(0.18) } ?? greys.wash)
-                              : (hovering ? greys.hover : .clear))
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            ZStack {
+                if let number {
+                    TabShortcutNumber(number: number, space: true)
+                } else {
+                    // Themes (fork): a space's own picture (spaceicons/) where it has one.
+                    SpaceIcon(name: space.name, symbol: space.symbol, size: 11)
+                }
+            }
+            // Its colour only while it's the one on screen: the others
+            // all grey alike, coloured or not, so a coloured space's
+            // button didn't read as the one you're in.
+            // Hovered and at rest as the doors beside it are (Door, idea 1034).
+            .foregroundStyle(current ? (space.tint ?? Palette.ink) : hovering ? Palette.ink.opacity(0.7) : greys.muted)
+            .opacity(current || hovering ? 1 : 0.75)
+            .frame(minWidth: squeezes ? 20 : 26, idealWidth: 26, maxWidth: 26, minHeight: 26, maxHeight: 26)
+            .background(
+                // The one on screen on a wash, of its colour if it has one.
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(current
+                          ? (space.tint.map { $0.opacity(0.18) } ?? greys.wash)
+                          : (hovering ? greys.hover : .clear))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }

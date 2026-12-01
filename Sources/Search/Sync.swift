@@ -69,7 +69,10 @@ enum SyncSettings {
         coded("search.keywords", \.keywords),
         coded("spaces", \.usesSpaces),
         coded("pins.list", \.listsPins),
-        coded("pins.home", \.pinsGoHome),
+        // Pins keep their site with no switch since 27 Nov 2026 (Retired):
+        // still sent, as Macs from before read it, but another Mac's old off
+        // no longer turns it off here (a test world still takes it).
+        retired(coded("pins.home", \.pinsGoHome)),
         raw("tabs.close.after", \.tabLife),
         raw("tabs.newPlace", \.newTabPlace),
         coded("tabs.shortcuts", \.showsTabShortcuts),
@@ -89,6 +92,14 @@ enum SyncSettings {
         "privacy.clickIDs", "privacy.gpc", "bookmarks.bar", "bookmarks.side", "quit.confirm",
     ]
 
+    /// A setting whose switch was taken out: read and sent as before, never
+    /// taken from another Mac outside a test world.
+    private static func retired(_ setting: Setting) -> Setting {
+        Setting(key: setting.key, read: setting.read, write: { prefs, text in
+            if Retired.synced { setting.write(prefs, text) }
+        })
+    }
+
     private static func coded<T: Codable & Equatable>(_ key: String, _ path: ReferenceWritableKeyPath<Preferences, T>) -> Setting {
         Setting(key: key, read: { SyncMerge.text($0[keyPath: path]) }, write: { prefs, text in
             guard let value = SyncMerge.value(T.self, text), prefs[keyPath: path] != value else { return }
@@ -105,9 +116,23 @@ enum SyncSettings {
         })
     }
 
-    @MainActor static func items(_ prefs: Preferences) -> [String: String] {
+    /// Settings whose default has changed. On a Mac where one was never
+    /// chosen, the new default is not a choice: it must not be stamped as an
+    /// edit and win over a value another Mac chose. Until chosen here, such a
+    /// setting reads as what the Macs last agreed (`agreed`), and is taken.
+    static let defaultChanged: Set<String> = ["glyph"]
+
+    @MainActor static func items(_ prefs: Preferences, agreed: [String: String] = [:],
+                                 store: UserDefaults = Store.settings) -> [String: String] {
         var out: [String: String] = [:]
-        for setting in all { out["set:" + setting.key] = setting.read(prefs) }
+        for setting in all {
+            let key = "set:" + setting.key
+            if defaultChanged.contains(setting.key), store.object(forKey: setting.key) == nil, let held = agreed[key] {
+                out[key] = held
+            } else {
+                out[key] = setting.read(prefs)
+            }
+        }
         return out
     }
 
@@ -227,6 +252,7 @@ final class Sync: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pass() }
         }
+        timer?.tolerance = 5 // Lets macOS batch this wakeup with others.
         schedule(after: 1)
     }
 
@@ -278,9 +304,9 @@ final class Sync: ObservableObject {
         defer { running = false }
         var seen = Set<String>()
         let prefs = Shared.prefs
-        seen.formUnion(run(scope: "app", in: root, current: { _ in SyncSettings.items(prefs) }, apply: { live in
+        seen.formUnion(run(scope: "app", in: root, current: { SyncSettings.items(prefs, agreed: $0) }, apply: { live in
             SyncSettings.apply(live, to: prefs)
-        }))
+        }, always: true))
         for profile in Profiles.shared.list {
             seen.formUnion(run(scope: Sync.scope(profile.id), in: root,
                                current: { Sync.items(of: profile.id, base: $0) },
@@ -292,8 +318,11 @@ final class Sync: ObservableObject {
 
     /// One scope: stamped, merged with the other Macs' files, applied, and
     /// written. The names of the other Macs read.
+    /// `always`: apply the merged items even when they match `current` —
+    /// settings, whose `current` may stand in what was agreed for what this
+    /// Mac shows (SyncSettings.defaultChanged); applying writes only what differs.
     private func run(scope: String, in root: URL, current: ([String: String]) -> [String: String],
-                     apply: ([String: String]) -> Void) -> [String] {
+                     apply: ([String: String]) -> Void, always: Bool = false) -> [String] {
         let files = FileManager.default
         let folder = root.appendingPathComponent(scope, isDirectory: true)
         do {
@@ -339,7 +368,7 @@ final class Sync: ObservableObject {
         let merged = SyncMerge.pass(current: here, base: state, theirs: theirs, device: device, now: now,
                                     understood: SyncItems.understood)
         let live = SyncMerge.live(merged)
-        if live != here { apply(live) }
+        if live != here || always { apply(live) }
         if merged != base, let data = try? JSONEncoder().encode(merged) {
             try? files.createDirectory(at: stateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? data.write(to: stateURL, options: .atomic)
@@ -423,11 +452,11 @@ final class Sync: ObservableObject {
     /// its pins, and, for one with sign-ins of its own, those too.
     private static func removeSpace(_ space: Space, profile: UUID) {
         if let window = Browsers.all.first(where: { $0.profileID == profile && !$0.isPopup && $0.spaces.contains { $0.id == space.id } }) {
-            window.deleteSpace(space.id)
+            window.deleteSpace(space.id, bySync: true)
             return
         }
         Spaces.write(Spaces.read(profile: profile).filter { $0.id != space.id }, profile: profile)
-        Session.erase(space: space.id)
+        Session.erase(space: space.id, .bySync)
         Pins.forget(space.id)
         if space.sharesSignIns != true { Spaces.erase(space.id) }
     }

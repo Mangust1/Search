@@ -458,6 +458,26 @@ final class Favicons {
         }
     }
 
+    /// A site's favicon.ico, asked for once, for a new tab's tile added by
+    /// its address (HomeTiles.swift): nothing when an icon is known for it
+    /// already, or it was asked this session and had none. Never for a
+    /// private tab, and never because a new tab opened.
+    func fetchOnce(for url: URL) {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), cached(for: url) == nil,
+              let site = Favicons.site(url),
+              let root = URL(string: "/favicon.ico", relativeTo: url)?.absoluteURL
+        else { return }
+        load()
+        let busyKey = site + "/"
+        guard !busy.contains(busyKey), !missing.contains(busyKey) else { return }
+        busy.insert(busyKey)
+        fetchesForTiles += 1
+        Task { await download([root], site: site, page: "/", dark: Favicons.dark, shy: false) }
+    }
+
+    /// How many `fetchOnce` has started, for the bench.
+    private(set) var fetchesForTiles = 0
+
     private enum Scheme { case any, light, dark }
 
     /// What a `media` attribute says about the scheme, if anything.
@@ -759,6 +779,9 @@ struct Mark: View {
     /// text), instead of the soft grey a resting mark usually wears: the
     /// ground's own, as the doors' (see Door), so it still reads on glass.
     var contrast = false
+    /// A plate behind an icon that would fade into a pinned square
+    /// (IconBackdrop, idea 1454).
+    var backdrop = false
 
     var body: some View {
         Group {
@@ -778,6 +801,7 @@ struct Mark: View {
                     .interpolation(.high)
                     .frame(width: size, height: size)
                     .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+                    .background { if backdrop { IconPlate(icon: icon, size: size) } }
             } else {
                 Text(letter)
                     .font(.system(size: size * 0.56, weight: .medium))

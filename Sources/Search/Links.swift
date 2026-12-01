@@ -59,6 +59,19 @@ final class Links: NSObject, NSApplicationDelegate {
         let waiting = MainActor.assumeIsolated { Browser.cancelAllFileImports() }
         guard waiting else {
             terminationPending = false
+            // Session cookies a page's fetch set since the last look, which
+            // WebKit announced to nobody: read once more, a second at most,
+            // and the quit asked for again (a few ms measured). Not
+            // .terminateLater, whose wait runs no MainActor work nor
+            // WebKit's reply, so the read never ended. A logout, restart or
+            // shutdown isn't held up: cancelled, it would be cancelled too;
+            // the stores are read every few seconds while in use anyway.
+            if !Links.systemQuit {
+                let saving = MainActor.assumeIsolated {
+                    SessionCookies.saveBeforeQuit { sender.terminate(nil) }
+                }
+                if saving { return .terminateCancel }
+            }
             // Only once the quit goes ahead: while it waits on an import,
             // a window closed is closed for good.
             MainActor.assumeIsolated { Browsers.quitting = true }
@@ -80,6 +93,14 @@ final class Links: NSObject, NSApplicationDelegate {
         // Returning from AppKit's first terminate call lets MainActor finish
         // the worker continuation and remove it from Browser's registry.
         return .terminateCancel
+    }
+
+    /// A quit sent by macOS for a logout, restart or shutdown: its Apple
+    /// Event says why ('why?'), one from a menu, ⌘Q or a script doesn't.
+    static var systemQuit: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass), event.eventID == AEEventID(kAEQuitApplication) else { return false }
+        return event.paramDescriptor(forKeyword: AEKeyword(0x7768_793F)) != nil  // 'why?'
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -120,7 +141,7 @@ final class Links: NSObject, NSApplicationDelegate {
         // is first asked for, and until then Search's own requests would go
         // out directly: making a store happens to ask for it early on
         // macOS 15.4, but on 14 the first update check can beat it.
-        MainActor.assumeIsolated { _ = BrowserProxy.shared }
+        MainActor.assumeIsolated { PerfLog.install(); _ = BrowserProxy.shared }
         Links.watchForTrouble()
         NSAppleEventManager.shared().setEventHandler(
             self, andSelector: #selector(handle(getURL:reply:)),
@@ -150,7 +171,7 @@ final class Links: NSObject, NSApplicationDelegate {
         // here, before the first is drawn, once more a turn later, and as
         // each is dressed. Open, with their tabs, and written down as they
         // were, until one is wanted (see Browsers.keepAway).
-        MainActor.assumeIsolated { Browsers.putAway() }
+        MainActor.assumeIsolated { PerfLog.mark("didFinishLaunching"); Browsers.putAway() }
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 Browsers.putAway()
@@ -164,11 +185,16 @@ final class Links: NSObject, NSApplicationDelegate {
         DispatchQueue.global(qos: .utility).async { ImportFile.sweepScratch() }
         Trim.start()
         MainActor.assumeIsolated {
+            Store.networkOnFirstInput()
             Shared.prefs.followFile()
             // The address field from any app, once asked for (Launcher.swift).
             Launcher.shared.start()
             // Live folders fetched, and kept fresh (LiveFolders.swift).
             LiveFolders.start()
+            // Back to a page's full screen after ⌘Tab (FullScreenReturn.swift).
+            FullScreenReturn.start()
+            // The Mac's screenshots in Downloads, once asked for (Screenshots.swift).
+            if Shared.prefs.screenshotsInDownloads { Screenshots.shared.watch(true) }
         }
         let plain = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true
         guard !plain else { return }
@@ -185,6 +211,9 @@ final class Links: NSObject, NSApplicationDelegate {
         guard let text = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
               let url = URL(string: text), Links.takes(url)
         else { return }
+        // A page is coming: WebKit's network process starts before its tab
+        // is made (Store.network).
+        MainActor.assumeIsolated { Store.network() }
         let sender = Self.sender(of: event)
         Links.take(url, sender: sender?.localizedName, pid: sender?.processIdentifier)
     }

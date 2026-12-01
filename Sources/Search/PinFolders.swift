@@ -227,6 +227,23 @@ enum PinTree {
         }
     }
 
+    /// The pages a folded folder's peek lists (FolderPeek.swift): the pins
+    /// in that folder itself, not in the folders inside it, the one looked
+    /// at last first. A pin with no look to go by (`looked` nil) comes after
+    /// every one that has, in the order given, the folder's. None for a
+    /// folder that is open, live, or gone.
+    static func peek(_ id: UUID, pins: [(id: UUID, folder: UUID?, looked: Date?)], folders: [PinFolder]) -> [UUID] {
+        guard let folder = sanitized(folders).first(where: { $0.id == id }), folder.collapsed, !folder.isLive else { return [] }
+        return pins.enumerated().filter { $0.element.folder == id }.sorted { a, b in
+            switch (a.element.looked, b.element.looked) {
+            case let (x?, y?) where x != y: return x > y
+            case (.some, nil): return true
+            case (nil, .some): return false
+            default: return a.offset < b.offset
+            }
+        }.map(\.element.id)
+    }
+
     // MARK: - a pin let go among the rows
 
     /// Where a pinned row carried among the folders goes: into `folder`
@@ -404,7 +421,16 @@ enum PinFolders {
     static func load() {
         guard !loaded else { return }
         loaded = true
-        if let data = try? Data(contentsOf: file) { bySpace = decode(data) }
+        guard let data = try? Data(contentsOf: file) else { return }
+        // Not even an object at the top (idea 1458): set aside, and the
+        // newest copy kept that reads brought back, never an empty list
+        // written over it at the next change.
+        if (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) == nil {
+            let kept = Store.recover(file) { (try? JSONSerialization.jsonObject(with: $0) as? [String: Any]) != nil }
+            bySpace = kept.map(decode) ?? [:]
+            return
+        }
+        bySpace = decode(data)
     }
 
     /// A space's folders as they now are, kept and passed to the other
