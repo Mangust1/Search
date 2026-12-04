@@ -32,14 +32,26 @@ final class Links: NSObject, NSApplicationDelegate {
 
     /// Only the user's Quit command asks; updater and system termination
     /// still go straight through the existing cleanup below.
-    @MainActor static func shouldQuit() -> Bool {
+    ///
+    /// Asks whenever Settings › General › Ask before quitting is on, or while
+    /// any download is still running so ⌘Q doesn't silently stop it (#1528,
+    /// idea 1154).
+    @MainActor static func shouldQuit(activeDownloads: Int? = nil) -> Bool {
         guard !askingToQuit else { return false }
-        guard Store.settings.bool(forKey: Preferences.confirmQuitKey) else { return true }
+        let activeDownloads = activeDownloads ?? Shared.fetches.activeCount
+        let confirms = Store.settings.bool(forKey: Preferences.confirmQuitKey)
+        guard confirms || activeDownloads > 0 else { return true }
         askingToQuit = true
         defer { askingToQuit = false }
         let alert = NSAlert()
         alert.messageText = "Quit Search?"
-        alert.informativeText = "Your windows and tabs will close."
+        if activeDownloads == 1 {
+            alert.informativeText = "A download is still in progress. Quitting now will stop it."
+        } else if activeDownloads > 1 {
+            alert.informativeText = "\(activeDownloads) downloads are still in progress. Quitting now will stop them."
+        } else {
+            alert.informativeText = "Your windows and tabs will close."
+        }
         alert.addButton(withTitle: "Quit").keyEquivalent = ""
         let cancel = alert.addButton(withTitle: "Cancel")
         alert.window.defaultButtonCell = cancel.cell as? NSButtonCell
@@ -109,6 +121,9 @@ final class Links: NSObject, NSApplicationDelegate {
         // And the bookmarks or downloads list saved a moment ago, still on
         // their way to the disk.
         Disk.drain()
+        // No app an extension started stays running once Search has gone,
+        // as with Chrome (idea 1549).
+        if #available(macOS 15.4, *) { ExtensionNative.stopAll() }
     }
 
     /// The nearest thing to a crash reporter a browser with no server can
@@ -301,17 +316,28 @@ final class Links: NSObject, NSApplicationDelegate {
     /// tabs. Its session is written as it closes (see Browsers.closing).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// New Window in the Dock icon's menu, as every browser has it.
+    /// New Window and New Private Tab in the Dock icon's menu, as every
+    /// browser has them (idea 1490).
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
-        let item = NSMenuItem(title: "New Window", action: #selector(newWindow), keyEquivalent: "")
-        item.target = self
-        menu.addItem(item)
+        for (title, action) in [("New Window", #selector(newWindow)), ("New Private Tab", #selector(newPrivateTab))] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
         return menu
     }
 
     @objc private func newWindow() {
         MainActor.assumeIsolated { Browsers.newWindow() }
+    }
+
+    /// As ⇧⌘N: into the window in front, the closed one brought back first.
+    @objc private func newPrivateTab() {
+        MainActor.assumeIsolated {
+            Browsers.frontBrowser.newShyTab()
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     /// The browser, once it has a window. Anything that came earlier is
