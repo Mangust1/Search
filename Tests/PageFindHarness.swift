@@ -194,6 +194,7 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         await checkStaleRequestsAndClear()
         await checkHorizontalHitScrollsIntoView()
         await checkLongHitScrollsIntoView()
+        await checkHitUnderFixedHeaderIsUncovered()
         await checkCutWalkFallsBackToWebKit()
     }
 
@@ -419,6 +420,30 @@ private final class PageFindHarness: NSObject, NSApplicationDelegate {
         let results = [first, second]
         check(results.allSatisfy { $0.available && $0.count == 17 && !$0.stale }, "Rapid Next requests both return the shared 17-hit list")
         check(results.compactMap(\.index).sorted() == [1, 2], "Two rapid Next requests advance to consecutive hits")
+    }
+
+    /// Fork: a hit inside the window but under a header that stays at the top is scrolled out from under it.
+    private func checkHitUnderFixedHeaderIsUncovered() async {
+        _ = try? await evaluate("""
+        (() => {
+          const cover = document.createElement("div");
+          cover.id = "cover";
+          cover.style.cssText = "position:fixed;top:0;left:0;right:0;height:120px;background:#333";
+          document.body.appendChild(cover);
+          scrollTo(0, document.querySelector("#horizontal").offsetTop - 40);
+        })()
+        """)
+        let result = await update("filler")
+        check(result.available && (result.count ?? 0) > 1, "The page has its filler hits, the first one in the sideways box")
+        let hit = try? await evaluate("""
+        (() => {
+          const r = getSelection().getRangeAt(0).getBoundingClientRect();
+          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return top ? (top.id === "cover" ? "cover" : "clear") : "none";
+        })()
+        """) as? String
+        check(hit == "clear", "A hit under a fixed header is scrolled out from under it (found: \(hit ?? "nil"))")
+        _ = try? await evaluate("document.querySelector('#cover').remove()")
     }
 
     private func checkLongHitScrollsIntoView() async {

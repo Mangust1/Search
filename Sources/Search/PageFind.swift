@@ -779,9 +779,17 @@ final class PageFind {
             const rect = range.getBoundingClientRect();
             const margin = 24;
             const scroller = win.document.scrollingElement;
-            if (scroller && rect.top < margin) scroller.scrollTop += rect.top - margin;
-            else if (scroller && rect.bottom > win.innerHeight - margin) {
-                scroller.scrollTop += rect.bottom - win.innerHeight + margin;
+            // Fork: a match off screen goes to the middle of the window, not
+            // to its edge, and so does one that is inside the window but
+            // under something else, such as a header that stays at the top
+            // (docs.aws.amazon.com, 2026-12-02: "1 of 1" and nothing to see).
+            let covered = false;
+            try {
+                const hit = win.document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+                covered = !!hit && !!element && !(hit === element || element.contains(hit) || hit.contains(element));
+            } catch (_) {}
+            if (scroller && (covered || rect.top < margin || rect.bottom > win.innerHeight - margin)) {
+                scroller.scrollTop += rect.top + rect.height / 2 - win.innerHeight / 2;
             }
             if (scroller && rect.left < margin) scroller.scrollLeft += rect.left - margin;
             else if (scroller && rect.right > win.innerWidth - margin) {
