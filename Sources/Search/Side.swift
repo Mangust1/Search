@@ -2226,8 +2226,13 @@ private struct PinSquare: View, Equatable {
 
     /// The square's grey, as `background` paints it: the unread badge's ring.
     private var squareGround: Color {
-        live ? greys.pinLive : selected ? greys.wash : hovering ? greys.tileHover : pinGround
+        live ? pinLiveGround : selected ? greys.wash : hovering ? greys.tileHover : pinGround
     }
+
+    /// Themes (fork): the live pin's square, "pinLive". Search's own is a
+    /// shade darker than the squares at rest, which on a lighter "pin" read
+    /// as a hole, not as the page in front.
+    private var pinLiveGround: Color { Theme.own("pinLive") ?? greys.pinLive }
 
     /// Themes (fork): a pin's square at rest has a key of its own, "pin".
     /// It was the split box's "tile", and a theme that left that box clear
@@ -2273,9 +2278,17 @@ private struct PinSquare: View, Equatable {
                     // row is darker than the white it sits on (Drice: the live
                     // pin barely showed among the others).
                     RoundedRectangle(cornerRadius: scale * 9 / 34, style: .continuous)
-                        .fill(greys.pinLive)
+                        .fill(pinLiveGround)
                         .overlay { LiveContrastEdge(radius: scale * 9 / 34) }
                         .modifier(LiveMatch(id: LivePill.id(browser), in: pill))
+                        // Themes (fork): with the stripe on, the live pin wears
+                        // the accent too, as the live tab's row does.
+                        .overlay {
+                            if Theme.flag("stripe") {
+                                RoundedRectangle(cornerRadius: scale * 9 / 34, style: .continuous)
+                                    .strokeBorder(Theme.accent.colour, lineWidth: 1.5)
+                            }
+                        }
                 } else {
                     RoundedRectangle(cornerRadius: scale * 9 / 34, style: .continuous)
                         .fill(selected ? greys.wash :

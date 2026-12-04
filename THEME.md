@@ -45,6 +45,7 @@ not touched by it.
 | `accentDim` | the line round the other pages of a split |
 | `tile` | the box round a split's tabs in the sidebar |
 | `pin` | a pinned tab's square at rest, behind its logo (else `tile`) |
+| `pinLive` | the live pinned tab's square (else Search's own, a shade darker than the rest); with `stripe` it also gets an `accent` outline |
 | `tileLine` | that box's outline and the lines between its tabs (else `hairline`) |
 | `stripe` | `true`: a 3-point `accent` bar down the left of the live tab |
 | `wash` | `true`: keep Search's own colour wash for a space on top of the palette (off by default once a theme is loaded) |

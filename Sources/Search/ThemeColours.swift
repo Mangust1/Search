@@ -80,6 +80,7 @@ extension Theme {
         ("accent", "the line round the focused page of a split, the live tab's stripe"),
         ("accentDim", "the line round the other pages of a split"),
         ("pin", "a pinned tab's square, behind its logo"),
+        ("pinLive", "the live pinned tab's square"),
         ("tile", "the box round a split's tabs in the sidebar"),
         ("tileLine", "that box's outline and the lines between its tabs"),
     ]
