@@ -67,6 +67,11 @@ struct Greys {
     let hover: Color
     let tile: Color
     let pinLive: Color
+    /// The live grey of a tab down to its mark across the top: the plain
+    /// live grey in a light window, the live pin's in a dark one, where the
+    /// plain one (white 7%) was hardly above the marks' tile (4%) and the
+    /// tab you're on looked like the others (idea 1771).
+    let markLive: Color
     /// The live and hovered greys for a row lying on a tile (a Split View
     /// tab's panes), so the two together land where the plain ones do.
     let washOnTile: Color
@@ -95,17 +100,17 @@ struct Greys {
     static var white: Greys { plainWhite.themed }
     static var frame: Greys { plainFrame.themed }
     private var themed: Greys {
-        Greys(wash: Theme.own("tab") ?? wash, hover: Theme.own("hover") ?? hover, tile: Theme.own("tile") ?? tile, pinLive: pinLive,
+        Greys(wash: Theme.own("tab") ?? wash, hover: Theme.own("hover") ?? hover, tile: Theme.own("tile") ?? tile, pinLive: pinLive, markLive: markLive,
               washOnTile: Theme.own("tab") ?? washOnTile, hoverOnTile: Theme.own("hover") ?? hoverOnTile,
               muted: Theme.own("muted") ?? muted, faint: Theme.own("faint") ?? faint)
     }
 
     private static let plainWhite = Greys(wash: shade(0.063, 0.073), hover: shade(0.035, 0.045),
-                             tile: shade(0.063, 0.073).opacity(0.55), pinLive: shade(0.10, 0.112),
+                             tile: shade(0.063, 0.073).opacity(0.55), pinLive: shade(0.10, 0.112), markLive: shade(0.063, 0.112),
                              washOnTile: shade(0.0294, 0.0342), hoverOnTile: shade(0.004, 0.005),
                              muted: shade(0.45, 0.5281), faint: shade(0.17, 0.236))
     private static let plainFrame = Greys(wash: shade(0.0628, 0.0865), hover: shade(0.0419, 0.0595),
-                             tile: shade(0.0314, 0.0432), pinLive: shade(0.0995, 0.1243),
+                             tile: shade(0.0314, 0.0432), pinLive: shade(0.0995, 0.1243), markLive: shade(0.0628, 0.1243),
                              washOnTile: shade(0.0324, 0.0452), hoverOnTile: shade(0.0108, 0.0169),
                              muted: shade(0.4241, 0.5459), faint: shade(0.1309, 0.2649))
 
@@ -324,10 +329,18 @@ enum Metrics {
     static let fieldWidth: CGFloat = 560
     /// The column of titles down the left, in the way that has one.
     static let side: CGFloat = 232
-    static let sideMin: CGFloat = 176
-    /// Narrower than this, with Narrow to icons on, the column is the strip
-    /// of icons (Preferences.narrowStrip).
-    static let narrowLine: CGFloat = 200
+    /// The least the column with titles is pulled to, as Chrome's vertical
+    /// tabs go: a site's mark and a few letters of its title. Narrower than
+    /// the lights with back, forward and reload beside them, those three go
+    /// down to a row of their own under the lights (SideBar.helmBelow).
+    /// It was 176, and with Narrow to icons on 200: the column was either
+    /// wide or the strip, with nothing between.
+    static let sideMin: CGFloat = 120
+    /// Pulled this far under sideMin, with Narrow to icons on, the column is
+    /// the strip of icons (Preferences.narrowStrip). Between the two it stays
+    /// at sideMin, so the least width with titles can be held and let go at
+    /// without the strip coming at the slightest move.
+    static let narrowLine: CGFloat = sideMin - 24
     static let sideMax: CGFloat = 440
 }
 
@@ -357,6 +370,63 @@ struct EdgeGrip: View {
             .animation(Motion.quick, value: lit)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+}
+
+/// The arrow over something of the window's that lies on a page: a sheet, a
+/// panel, or the column folded out over the page.
+///
+/// WebKit turns a page's cursor — `cursor: none`, or the I-beam over text —
+/// into an AppKit cursor rect across the web view. SwiftUI surfaces layered
+/// on top add no rect of their own, so when the pointer crosses from the page
+/// onto one, the page's rect still wins, and its cursor stays until a click.
+/// This gives the surface one arrow-sized rect to win with, its NSView
+/// sitting above the page (a sheet is drawn by `.overlay { panels }` on
+/// `ContentView.body`; the column by Fold). It lets clicks through, so the
+/// surface's own fields, links and edge keep their cursors.
+struct CursorGround: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { CursorGroundView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+final class CursorGroundView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    // Track cursorUpdate alongside cursor rects so exiting an NSTextView
+    // field editor (which sets the I-beam via tracking-area cursorUpdate) onto
+    // a SwiftUI surface like the New Tab page immediately resets to the arrow
+    // from every edge (#2039).
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.cursorUpdate, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        ))
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
+    // Re-arm the rect each time this view joins a window or changes size, so
+    // AppKit notices it even if the pointer has not moved since the surface
+    // appeared. Without this the arrow only shows after a twitch.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func layout() {
+        super.layout()
+        window?.invalidateCursorRects(for: self)
     }
 }
 
@@ -429,11 +499,40 @@ struct ResizeEdgeCursor: NSViewRepresentable {
 
         override func mouseExited(with event: NSEvent) { set(false) }
 
+        /// AppKit sends no exit when the edge moves away from a pointer that
+        /// stays still: the folded column sliding back out of the way took
+        /// the edge with it, the pill stayed lit, and the column came back
+        /// already lit (and, folded, stayed out). While the pointer counts as
+        /// on the edge, the edge asks where it really is a few times a
+        /// second, and again whenever it is hidden or changes window.
+        private var watch: Timer?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if inside { resync() }
+        }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            set(false)
+        }
+
         private func set(_ on: Bool) {
             guard on != inside else { return }
             inside = on
+            watch?.invalidate()
+            watch = nil
+            if on {
+                let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.resync() }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                watch = timer
+            }
             hover?(on)
         }
+
+        deinit { watch?.invalidate() }
     }
 }
 

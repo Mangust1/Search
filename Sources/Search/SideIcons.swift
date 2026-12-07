@@ -80,6 +80,7 @@ enum IconTiles {
         var marks: [String] = []
         if tab.shy { marks.append("Private") }
         if tab.recording { marks.append("Recording") }
+        marks += CaptureSign.words(tab)
         if !tab.nav.loading && tab.muted { marks.append("Muted") } else if !tab.nav.loading && tab.noisy { marks.append("Playing sound") }
         if !marks.isEmpty { lines.append(marks.joined(separator: " · ")) }
         return lines.joined(separator: "\n")
@@ -115,6 +116,14 @@ struct IconTile: View {
     private var speaker: Bool { CornerSpeaker.shows(for: tab) }
     private var closable: Bool { interactive && live && tab.pin == nil }
     private var crossShows: Bool { closable && dwelled && (hovering || overCross) }
+    /// Close button in the middle of the icon (#1972): the tab you're on
+    /// trades its mark for a big × the moment the pointer is over it, and a
+    /// click there closes it, as before idea 1312. Off unless turned on.
+    private var middle: Bool { prefs.iconCrossInMiddle }
+    /// Whether resting on it shows its page's card (PinPreview.swift): a
+    /// pin's, or any tab's with Preview every tab on hover on (#2057).
+    private var glances: Bool { prefs.pinPreviews && (tab.pin != nil || prefs.tabPreviews) }
+    private var middleCrossShows: Bool { middle && closable && hovering }
 
     /// How long the pointer stays on the tab you're on before its cross
     /// shows: a pass over the column, or a click for the address, is quicker.
@@ -128,7 +137,13 @@ struct IconTile: View {
     var body: some View {
         let _ = Bench.count("row")
         ZStack {
-            if interactive, let number = shortcutNumbers[tab.id] {
+            if middleCrossShows {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(Palette.muted)
+                    .frame(width: 15, height: 15)
+                    .background(Palette.ink.opacity(0.07), in: Circle())
+            } else if interactive, let number = shortcutNumbers[tab.id] {
                 TabShortcutNumber(number: number)
             } else if nav.loading {
                 Ring()
@@ -139,8 +154,9 @@ struct IconTile: View {
             } else {
                 // The strip shows what the rows with titles would, letters
                 // or icons; icons only has always shown icons.
-                Mark(icon: prefs.narrowStrip && prefs.glyph == .letters ? nil : tab.icon, letter: tab.monogram, size: 16, dim: tab.asleep,
+                Mark(icon: prefs.narrowStrip && prefs.glyph == .letters ? nil : tab.icon, letter: tab.monogram, size: 16, dim: tab.looksAsleep,
                      backdrop: tab.pin != nil)
+                    .modifier(SleepMoon(visible: interactive && tab.showsSleepMoon))
                     .opacity(live || hovering ? 1 : 0.85)
             }
         }
@@ -149,7 +165,13 @@ struct IconTile: View {
         // tile cannot close it with that same press; and only after the
         // dwell, in the corner, so neither can a click for its address.
         .overlay(alignment: .topLeading) {
-            if closable { cross }
+            if closable && !middle { cross }
+        }
+        .overlay {
+            if closable && middle {
+                CloseClick(armed: middleCrossShows, act: close)
+                    .frame(width: 22, height: 22)
+            }
         }
         .overlay(alignment: .topTrailing) {
             if tab.recording {
@@ -159,6 +181,9 @@ struct IconTile: View {
                     .overlay(Circle().strokeBorder(Palette.ground, lineWidth: 1))
                     .padding(4)
                     .allowsHitTesting(false)
+            } else if tab.capture.camera == .active || tab.capture.microphone == .active {
+                // The camera or the microphone live (CaptureSign.swift).
+                CaptureDot(tab: tab)
             } else if browser.peekFrom == tab.id, let page = browser.peekTab {
                 PeekBadge(page: page, size: 12).padding(1)
             }
@@ -187,12 +212,15 @@ struct IconTile: View {
             // the field over the page, as ⌘L does in this column.
             if live { browser.beginTabEdit(tab) } else { browser.select(tab) }
         })
-        .modifier(ModifiedTabClick { if interactive { browser.extendTabSelection(to: tab, modifiers: $0) } })
-        .modifier(OptionClick { if interactive { browser.optionClick(tab) } })
+        .modifier(ModifiedTabClick(browser: browser, tab: tab, enabled: interactive))
         .overlay { if interactive { MiddleClick(act: close) } }
-        .onHover { over in hovering = over }
-        .task(id: closable && (hovering || overCross)) {
-            guard closable && (hovering || overCross) else { dwelled = false; return }
+        .onHover { over in
+            hovering = over
+            // A glance at its page, as a row in the column has (PinPreview.swift).
+            if interactive, glances { PinPreview.hover(over, tab: tab, in: browser) }
+        }
+        .task(id: closable && !middle && (hovering || overCross)) {
+            guard closable && !middle && (hovering || overCross) else { dwelled = false; return }
             try? await Task.sleep(for: Self.crossDwell)
             if !Task.isCancelled { dwelled = true }
         }
@@ -233,7 +261,8 @@ struct IconTile: View {
         }
         // The title, after the system's tooltip delay. Nothing else comes
         // out under the pointer: no title sliding out, no column widening.
-        .help(tip)
+        // The glance says its name; the tab in front has none, so it keeps its tip.
+        .help(glances && !live ? "" : tip)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tip)
         .accessibilityAddTraits(.isButton)

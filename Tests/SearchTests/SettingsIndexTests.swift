@@ -15,7 +15,8 @@ final class SettingsIndexTests: XCTestCase {
                            "pins.home", "pins.peek", "links.peek", "links.peekClick", "pages.120", "pages.120.mode",
                            "swipe.history", "tabs.address", "links.show", "float.flicks", "spaces", "pins.list",
                            "newtab.floating", "search.shift", "search.shiftCustom", "tabs.swipeBackCloses",
-                           "tabs.memory", "fold.loadingLine"]
+                           "tabs.memory", "fold.loadingLine", "pins.colours", "pins.sameTab",
+                           "passwords.apple", "passwords.apple.keep", "window.glass", "layout.cards"]
 
     private func fresh(_ body: () -> Void) {
         let saved = touched.map { ($0, Store.settings.object(forKey: $0)) }
@@ -48,6 +49,15 @@ final class SettingsIndexTests: XCTestCase {
             // A row for a feature this Mac's WebKit lacks isn't listed at all.
             guard SettingsIndex.item(id) != nil else { continue }
             XCTAssertTrue(SettingsIndex.find(words).contains { $0.id == id }, words)
+        }
+    }
+
+    func testFullURLSettingIsFindableByAddressAndProtocol() {
+        let row = SettingsIndex.item("address.shown")
+        XCTAssertEqual(row?.title, "Always show the address bar")
+        XCTAssertEqual(row?.group, "window")
+        for word in ["full URL", "address bar", "HTTPS", "protocol"] {
+            XCTAssertTrue(SettingsIndex.find(word).contains { $0.id == "address.shown" }, word)
         }
     }
 
@@ -87,6 +97,98 @@ final class SettingsIndexTests: XCTestCase {
         }
     }
 
+    func testSameTabAcrossSpacesIsOffByDefaultAndFindable() {
+        fresh {
+            let prefs = Preferences()
+            let key = "pins.sameTab"
+            XCTAssertFalse(prefs.pinsSameTab)
+            XCTAssertNil(Store.settings.object(forKey: key))
+            let row = SettingsIndex.item(key)
+            XCTAssertEqual(row?.keys, [key])
+            // A line of More for spaces, under Advanced, beside the other
+            // switches that only apply with Spaces on.
+            XCTAssertEqual(row?.within, "spaces.extras")
+            XCTAssertEqual(row?.advanced, true)
+            XCTAssertEqual(row?.group, "spaces")
+            XCTAssertEqual(row?.page, .spaces)
+            XCTAssertTrue(SettingsIndex.find("shared pins video").contains { $0.id == key })
+            if let row {
+                prefs.usesSpaces = false
+                XCTAssertFalse(SettingsIndex.applies(row, prefs))
+                prefs.usesSpaces = true
+                XCTAssertTrue(SettingsIndex.applies(row, prefs))
+            }
+            XCTAssertTrue(SettingsIndex.apply(key, true, to: prefs))
+            XCTAssertTrue(Preferences().pinsSameTab)
+        }
+    }
+
+    /// Grain and Transparency found with Glass off said to look in the
+    /// space's Colour…, which has no Glass section then: they name Glass.
+    func testGlassLinesDimmedSayWhatTheyNeed() {
+        fresh {
+            let prefs = Preferences()
+            for key in ["window.glass.grain", "window.glass.clear"] {
+                guard let row = SettingsIndex.item(key) else { return XCTFail(key) }
+                XCTAssertTrue(SettingsIndex.find("grain").contains { $0.id == "window.glass.grain" })
+                prefs.glass = false
+                prefs.usesSpaces = true
+                XCTAssertFalse(SettingsIndex.applies(row, prefs))
+                XCTAssertEqual(SettingsIndex.needs(row, prefs), "Only with Glass on, in Appearance › Window")
+                prefs.usesSpaces = false
+                XCTAssertFalse(SettingsIndex.applies(row, prefs))
+                XCTAssertEqual(SettingsIndex.needs(row, prefs), "Only with Glass on, in Appearance › Window")
+                prefs.glass = true
+                prefs.usesSpaces = true
+                XCTAssertFalse(SettingsIndex.applies(row, prefs))
+                XCTAssertEqual(SettingsIndex.needs(row, prefs), "With spaces on, in the space's menu › Colour…")
+                prefs.usesSpaces = false
+                XCTAssertTrue(SettingsIndex.applies(row, prefs))
+            }
+        }
+    }
+
+    func testFullScreenCardSearchNamesBothRequirements() throws {
+        let row = try XCTUnwrap(SettingsIndex.find("full screen").first { $0.id == "layout.cardsFullScreen" })
+        fresh {
+            let prefs = Preferences()
+            prefs.sidebar = true
+            prefs.cards = false
+            XCTAssertFalse(SettingsIndex.applies(row, prefs))
+            XCTAssertEqual(SettingsIndex.needs(row, prefs), "Only with the tabs down a side and The page as a card on")
+            prefs.cards = true
+            XCTAssertTrue(SettingsIndex.applies(row, prefs))
+            prefs.sidebar = false
+            XCTAssertFalse(SettingsIndex.applies(row, prefs))
+        }
+    }
+
+    /// Stay connected after Search quits (#1515): No unless chosen, with
+    /// nothing written for it, so an idle Search starts no second process;
+    /// a row under Apple Passwords' switch, there while it is on.
+    func testStayConnectedAfterQuitIsOffUnlessChosen() {
+        fresh {
+            let key = "passwords.apple.keep"
+            XCTAssertFalse(Preferences().appleStaysConnected)
+            XCTAssertNil(Store.settings.object(forKey: key), "nothing written for the default")
+            let prefs = Preferences()
+            prefs.appleStaysConnected = true
+            XCTAssertTrue(Preferences().appleStaysConnected, "turned on, it stands")
+
+            let row = SettingsIndex.item(key)
+            XCTAssertEqual(row?.keys, [key])
+            XCTAssertEqual(row?.within, "passwords.apple", "a line under Apple Passwords' switch")
+            XCTAssertEqual(row?.page, .passwords)
+            if let row {
+                prefs.applePasswords = false
+                XCTAssertFalse(SettingsIndex.applies(row, prefs))
+                prefs.applePasswords = true
+                XCTAssertTrue(SettingsIndex.applies(row, prefs))
+            }
+            XCTAssertTrue(SettingsIndex.find("apple passwords code").contains { $0.id == key })
+        }
+    }
+
     /// A tab's memory on hover (idea 441): off, and nothing written until
     /// the switch is turned on; then it stays on.
     func testTabMemoryOffUnlessTurnedOn() {
@@ -100,6 +202,20 @@ final class SettingsIndexTests: XCTestCase {
             // Found by the words a person would type.
             for word in ["tab memory", "memory on hover", "ram"] {
                 XCTAssertTrue(SettingsIndex.find(word).contains { $0.id == "tabs.memory" }, word)
+            }
+        }
+    }
+
+    /// Pinned squares in colour: off by default with nothing written until
+    /// turned on, and found by the words a person would type.
+    func testPinColoursOffUnlessTurnedOn() {
+        fresh {
+            XCTAssertFalse(Preferences().pinColours)
+            XCTAssertNil(Store.settings.object(forKey: "pins.colours"), "nothing written for the default")
+            Store.settings.set(true, forKey: "pins.colours")
+            XCTAssertTrue(Preferences().pinColours, "turned on by hand, it stays on")
+            for word in ["arc", "border", "ring", "dim"] {
+                XCTAssertTrue(SettingsIndex.find(word).contains { $0.id == "pins.colours" }, word)
             }
         }
     }
@@ -218,6 +334,29 @@ final class SettingsIndexTests: XCTestCase {
         }
     }
 
+    /// A line found with its row is drawn once, under that row; found
+    /// alone, it is a row of the results.
+    func testALineFoundWithItsRowIsDrawnOnce() {
+        let both = SettingsIndex.drawnOnce(SettingsIndex.find("new tab"), Shared.prefs)
+        XCTAssertTrue(both.contains { $0.id == "tabs.newPlace" })
+        XCTAssertFalse(both.contains { $0.within == "tabs.newPlace" }, both.map(\.id).description)
+        // "close" found Keep the window when its last tab closes, with Close
+        // the window with its last page under it, and that line again (#1942).
+        let closing = SettingsIndex.drawnOnce(SettingsIndex.find("close"), Shared.prefs)
+        XCTAssertTrue(closing.contains { $0.id == "tabs.keepWindow" })
+        XCTAssertFalse(closing.contains { $0.id == "tabs.closeWindowWithPage" }, closing.map(\.id).description)
+        let alone = SettingsIndex.drawnOnce(SettingsIndex.find("incognito"), Shared.prefs)
+        XCTAssertTrue(alone.contains { $0.id == "tabs.privateWindow" })
+        // A line its row leaves out, as things are set, is still found.
+        let prefs = Shared.prefs
+        let before = prefs.roomyTabs
+        defer { prefs.roomyTabs = before }
+        prefs.roomyTabs = false
+        let dimmed = SettingsIndex.drawnOnce(SettingsIndex.find("bigger pinned"), prefs)
+        XCTAssertTrue(dimmed.contains { $0.id == "sidebar.roomy" })
+        XCTAssertTrue(dimmed.contains { $0.id == "sidebar.roomy.squares" }, dimmed.map(\.id).description)
+    }
+
     /// A line of a row that holds several: its row is real, drawn, wide, on
     /// the same page and as advanced; and the find field still finds the line.
     func testLinesSitInARealRow() {
@@ -294,6 +433,8 @@ final class SettingsIndexTests: XCTestCase {
         // Under Advanced, or a line of a row of several, still found.
         XCTAssertTrue(SettingsIndex.find("middle button").contains { $0.id == "autoscroll" })
         XCTAssertTrue(SettingsIndex.find("liquid glass").contains { $0.id == "tabs.liquid" })
+        XCTAssertTrue(SettingsIndex.find("glass on pinned").contains { $0.id == "tabs.liquid.pins" })
+        XCTAssertTrue(SettingsIndex.lines(of: "tabs.liquid").contains { $0.id == "tabs.liquid.pins" })
         XCTAssertTrue(SettingsIndex.find("double click rename").contains { $0.id == "tabs.clickRenames" })
         XCTAssertTrue(SettingsIndex.find("backspace").contains { $0.id == "keys.backspaceBack" })
         XCTAssertTrue(SettingsIndex.find("smooth scrolling").contains { $0.id == "wheel.smooth" && $0.advanced && $0.within == "mouse.habits" })
@@ -308,5 +449,96 @@ final class SettingsIndexTests: XCTestCase {
         XCTAssertTrue(SettingsIndex.find("advanced").isEmpty == false)
         XCTAssertTrue(SettingsIndex.find("").isEmpty)
         XCTAssertTrue(SettingsIndex.find("zzzz nothing").isEmpty)
+    }
+
+    func testFloatingColumnInEdgeToEdgeModeIsOffByDefaultFindableAndDrivesColumnFloats() {
+        let keys = ["sidebar", "layout.cards", "sidebar.floating"]
+        let saved = keys.map { ($0, Store.settings.object(forKey: $0)) }
+        defer {
+            for (key, value) in saved { Store.settings.set(value, forKey: key) }
+        }
+        keys.forEach(Store.settings.removeObject(forKey:))
+
+        let prefs = Preferences()
+        XCTAssertFalse(prefs.floatingColumn)
+        XCTAssertNil(Store.settings.object(forKey: "sidebar.floating"))
+
+        let row = SettingsIndex.item("sidebar.floating")
+        XCTAssertEqual(row?.within, "window.column")
+        XCTAssertEqual(row?.advanced, true)
+        XCTAssertEqual(row?.page, .appearance)
+        XCTAssertTrue(SettingsIndex.find("floating island").contains { $0.id == "sidebar.floating" })
+
+        if let row {
+            prefs.sidebar = true
+            prefs.cards = true
+            XCTAssertFalse(SettingsIndex.applies(row, prefs), "Only applies in Edge to edge mode")
+            prefs.cards = false
+            XCTAssertTrue(SettingsIndex.applies(row, prefs))
+            prefs.sidebar = false
+            XCTAssertFalse(SettingsIndex.applies(row, prefs))
+            prefs.sidebar = true
+        }
+
+        let browser = Browser(record: WindowRecord())
+        defer { browser.closeAll() }
+        browser.prefs.sidebar = true
+        browser.prefs.cards = false
+        browser.folded = true
+        XCTAssertFalse(browser.columnFloats, "Off by default in Edge to edge mode")
+
+        XCTAssertTrue(SettingsIndex.apply("sidebar.floating", true, to: browser.prefs))
+        XCTAssertTrue(browser.prefs.floatingColumn)
+        XCTAssertTrue(Preferences().floatingColumn)
+        XCTAssertTrue(browser.columnFloats, "Folded sidebar floats as a rounded card in Edge to edge mode when enabled")
+    }
+
+    func testDownloadIconsAreOffByDefaultAndFindable() {
+        let saved = Store.settings.object(forKey: "downloads.icons")
+        defer { Store.settings.set(saved, forKey: "downloads.icons") }
+        Store.settings.removeObject(forKey: "downloads.icons")
+
+        let prefs = Preferences()
+        XCTAssertFalse(prefs.downloadIcons, "a download's buttons keep their words unless asked")
+        XCTAssertNil(Store.settings.object(forKey: "downloads.icons"))
+
+        let row = SettingsIndex.item("downloads.icons")
+        XCTAssertEqual(row?.page, .general)
+        XCTAssertEqual(row?.advanced, true)
+        XCTAssertTrue(SettingsIndex.find("show in finder icon").contains { $0.id == "downloads.icons" })
+        XCTAssertTrue(SettingsIndex.find("remove x").contains { $0.id == "downloads.icons" })
+        XCTAssertTrue(SettingsIndex.find("resume icon").contains { $0.id == "downloads.icons" })
+
+        XCTAssertTrue(SettingsIndex.apply("downloads.icons", true, to: prefs))
+        XCTAssertTrue(prefs.downloadIcons)
+        XCTAssertTrue(Preferences().downloadIcons, "kept across launches")
+    }
+    /// Idea 1772: the trackpad's taps on back and forward swipes are on for
+    /// everyone and can be turned off from Mouse and key habits.
+    func testSwipeTapsAreOnByDefaultFindableAndTurnOff() {
+        let saved = Store.settings.object(forKey: "swipe.taps")
+        defer {
+            Store.settings.set(saved, forKey: "swipe.taps")
+            PageView.swipeTaps = Store.settings.object(forKey: "swipe.taps") as? Bool ?? true
+        }
+        Store.settings.removeObject(forKey: "swipe.taps")
+
+        let prefs = Preferences()
+        XCTAssertTrue(prefs.swipeTaps, "the taps stay as they were for everyone who never touched it")
+        XCTAssertTrue(PageView.swipeTaps)
+        XCTAssertNil(Store.settings.object(forKey: "swipe.taps"))
+
+        let row = SettingsIndex.item("swipe.taps")
+        XCTAssertEqual(row?.within, "mouse.habits")
+        XCTAssertEqual(row?.advanced, true)
+        for words in ["haptic", "trackpad tap", "swipe feedback", "force touch"] {
+            XCTAssertTrue(SettingsIndex.find(words).contains { $0.id == "swipe.taps" }, words)
+        }
+
+        XCTAssertTrue(SettingsIndex.apply("swipe.taps", false, to: prefs))
+        XCTAssertFalse(prefs.swipeTaps)
+        XCTAssertFalse(PageView.swipeTaps, "the swipe reads it at once")
+        XCTAssertEqual(SettingsIndex.values(prefs)["swipe.taps"] as? Bool, false)
+        XCTAssertFalse(Preferences().swipeTaps, "kept across launches")
     }
 }

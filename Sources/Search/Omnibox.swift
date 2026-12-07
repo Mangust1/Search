@@ -45,8 +45,17 @@ struct Omnibox: View {
     /// Settings › The field in the middle of the window (idea 753).
     var high = false
 
-    init(browser: Browser, over: Bool, fitted: Bool = false, tab: Tab.ID? = nil, listOnly: CGFloat? = nil, high: Bool = false) {
+    /// The page's card corners, for the cover over a pane (see CardClip):
+    /// cut to them, as the page under it is, not square over them. Nought
+    /// for a cover over more than a card (the whole window's field).
+    var corner: CGFloat = 0
+    var squareTop = false
+
+    init(browser: Browser, over: Bool, fitted: Bool = false, tab: Tab.ID? = nil, listOnly: CGFloat? = nil, high: Bool = false,
+         corner: CGFloat = 0, squareTop: Bool = false) {
         self.high = high
+        self.corner = corner
+        self.squareTop = squareTop
         self.browser = browser
         self.typing = browser.typing
         self.over = over
@@ -89,29 +98,51 @@ struct Omnibox: View {
             // ⌘T's and ⌘L's field had no caret (idea 1033).
             if browser.fieldShowing, !browser.editingInline, high || !browser.fieldOnWindow {
                 if over {
+                    // Reset the cursor over the dimmed cover and floating tiles
+                    // when leaving the address field (#2039).
+                    CursorGround()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea(.all, edges: fitted ? [] : .all)
                     // The page is still there, just out of the way.
                     // Or out of sight, for whoever asked (Settings › Hide
                     // the page behind the field).
-                    Rectangle()
+                    Metrics.cardOutline(corner, squareTop: squareTop)
                         .fill(Palette.ground.opacity(browser.prefs.fieldHidesPage ? 1 : 0.74))
+                        // The whole pane still puts the field away: the
+                        // page's view, cut round only to the eye, would take
+                        // a click in its corners.
+                        .contentShape(Rectangle())
                         .ignoresSafeArea(.all, edges: fitted ? [] : .all)
                         .onTapGesture { browser.dismiss() }
                         .transition(.opacity)
                 }
 
+                let showsList = !browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil
+                let showsTiles = over && HomeTiles.showing(browser)
+
                 field
                     .frame(width: width)
                 // The list hangs below the field rather than stacking with it,
                 // so a list that grows never lifts the field out from under
-                // what is being typed.
+                // what is being typed. In ⌘T's floating field, site chips sit
+                // underneath the list (or directly under the field when the
+                // list is empty) so typing never shifts the list up (#1951).
                 .overlay(alignment: .top) {
                     // Present or gone, not always-on-and-hidden: the list keeps
                     // the appear and disappear it had, and the overlay is what
                     // keeps that from moving the field.
-                    if !browser.offers.isEmpty || browser.siteOffer != nil || browser.switcherNote != nil {
-                        list
-                            .frame(width: width)
-                            .offset(y: Self.fieldHeight + 8)
+                    if showsList || showsTiles {
+                        VStack(spacing: 12) {
+                            if showsList {
+                                list
+                                    .frame(width: width)
+                            }
+                            if showsTiles {
+                                HomeTiles(browser: browser, floating: true, floatingWidth: width)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .offset(y: Self.fieldHeight + (showsList ? 8 : 12))
                     }
                 }
                 // Lifted a little above centre: dead centre reads as low,
@@ -125,7 +156,8 @@ struct Omnibox: View {
                 // an animation of its own. Its rows follow what was typed or
                 // pasted at once — sliding into place on a spring between
                 // keystrokes, they trailed behind the field.
-                .animation(Motion.quick, value: browser.offers.isEmpty && browser.siteOffer == nil && browser.switcherNote == nil)
+                .animation(Motion.quick, value: showsList)
+                .animation(Motion.quick, value: showsTiles)
                 .animation(Motion.settle, value: refused)
             }
         }
@@ -926,17 +958,47 @@ struct AddressField: NSViewRepresentable {
                 browser.submit()
                 return true
             case #selector(NSResponder.moveDown(_:)):
-                browser.walk(1)
+                if HomeTiles.showing(browser), HomeTiles.count(browser) > 0,
+                   browser.offers.isEmpty || browser.picked == browser.offers.count - 1 {
+                    browser.picked = nil
+                    (control as? Field)?.handedOff = true
+                    NotificationCenter.default.post(name: HomeTiles.focusFirst, object: browser)
+                } else {
+                    browser.walk(1)
+                }
                 return true
             case #selector(NSResponder.moveUp(_:)):
-                browser.walk(-1)
+                if HomeTiles.showing(browser), HomeTiles.count(browser) > 0,
+                   browser.picked == nil {
+                    (control as? Field)?.handedOff = true
+                    NotificationCenter.default.post(name: HomeTiles.focusLast, object: browser)
+                } else {
+                    browser.walk(-1)
+                }
                 return true
-            case #selector(NSResponder.insertTab(_:)) where textView.string.isEmpty && HomeTiles.showing(browser)
-                && HomeTiles.count(browser) > 0:
-                // Tab from a new tab's empty field: to its first site tile
-                // (HomeTiles.swift), the way down to them by keys.
+            case #selector(NSResponder.moveRight(_:)) where textView.string.isEmpty && browser.typed.isEmpty
+                && browser.picked == nil && HomeTiles.showing(browser) && HomeTiles.count(browser) > 0:
                 (control as? Field)?.handedOff = true
                 NotificationCenter.default.post(name: HomeTiles.focusFirst, object: browser)
+                return true
+            case #selector(NSResponder.moveLeft(_:)) where textView.string.isEmpty && browser.typed.isEmpty
+                && browser.picked == nil && HomeTiles.showing(browser) && HomeTiles.count(browser) > 0:
+                (control as? Field)?.handedOff = true
+                NotificationCenter.default.post(name: HomeTiles.focusLast, object: browser)
+                return true
+            case #selector(NSResponder.insertTab(_:)) where browser.typed.isEmpty && HomeTiles.showing(browser)
+                && HomeTiles.count(browser) > 0:
+                // Tab from a new tab's empty field (or off the bottom of recent
+                // places): to its first site tile (HomeTiles.swift).
+                browser.picked = nil
+                (control as? Field)?.handedOff = true
+                NotificationCenter.default.post(name: HomeTiles.focusFirst, object: browser)
+                return true
+            case #selector(NSResponder.insertBacktab(_:)) where browser.typed.isEmpty && HomeTiles.showing(browser)
+                && HomeTiles.count(browser) > 0:
+                browser.picked = nil
+                (control as? Field)?.handedOff = true
+                NotificationCenter.default.post(name: HomeTiles.focusLast, object: browser)
                 return true
             case #selector(NSResponder.deleteWordBackward(_:)),
                  #selector(NSResponder.deleteToBeginningOfLine(_:)):
@@ -1011,6 +1073,7 @@ class WebsiteAddressField: RoomyField {
     var pasteAndGo: ((URL) -> Void)?
     var canPasteAndGo: () -> Bool = { true }
     var pasteAndGoPasteboard: () -> NSPasteboard = { .general }
+    var copyExpandedAddress: ((String, NSRange) -> String?)?
 
     fileprivate lazy var addressEditor: AddressEditor = {
         // This initializer builds the text storage and layout machinery.
@@ -1032,6 +1095,16 @@ class WebsiteAddressField: RoomyField {
 
 private final class AddressEditor: NSTextView {
     weak var field: WebsiteAddressField?
+
+    override func copy(_ sender: Any?) {
+        guard let field,
+              let text = field.copyExpandedAddress?(string, selectedRange()) else {
+            return super.copy(sender)
+        }
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(text, forType: .string)
+    }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let native = super.menu(for: event)

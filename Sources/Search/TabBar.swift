@@ -5,8 +5,9 @@ import SwiftUI
 /// of one and into the other.
 struct TabBar: View {
     /// The room kept at the start for the window's buttons: none to speak of
-    /// in full screen, where macOS takes them away (idea 184).
-    private var lights: CGFloat { browser.fullScreen ? 12 : Metrics.lights }
+    /// in full screen, where macOS takes them away (idea 184), unless Search
+    /// draws its own there (idea 1679).
+    private var lights: CGFloat { browser.lightsAway ? 12 : Metrics.lights }
 
     @ObservedObject var browser: Browser
 
@@ -74,12 +75,15 @@ struct TabBar: View {
                 // theirs, only as tall as they are: above and below them is
                 // title bar too.
                 DragStrip(reserved: lights + dot + leading + (making ? min(540, row.room) : row.run) + Metrics.tabGap + Metrics.plusWidth, trailing: doors + 12,
-                          band: making ? nil : TabBar.band, onDoubleClick: { browser.newTab() })
+                          band: making ? nil : TabBar.band, onDoubleClick: { browser.newTabByHand() })
                 // And the corner the lights sit in, which is title bar too —
                 // with the stretch past the plus a full row still keeps
                 // (Metrics.tabRowHold), where to take hold when tabs fill it.
                 DragStrip()
                     .frame(width: lights)
+                    // Search's own buttons there in full screen, when
+                    // Settings asks (FullScreenLights, idea 1679).
+                    .overlay { if browser.ownLights { FullScreenLights(vertical: false) } }
 
                 HStack(spacing: Metrics.tabGap) {
                     // Back, forward and reload by the lights, when asked.
@@ -91,7 +95,7 @@ struct TabBar: View {
                     if browser.prefs.showsProfileDoor { ProfileBadge(browser: browser) }
                     // The page's address, when it is to be in sight: before the tabs.
                     if browser.prefs.addressLine {
-                        AddressLine(browser: browser)
+                        AddressLine(browser: browser, cardAtEnd: true)
                             .frame(width: browser.prefs.addressWidth.width)
                             .padding(.trailing, AddressLine.after)
                             .zIndex(2)
@@ -199,13 +203,16 @@ struct TabBar: View {
                                 .frame(height: TabBar.band)
                                 // The live tab as a pane of Liquid Glass, held
                                 // to the run (LiquidTab.swift).
-                                .liveLens(browser, motion: lens)
+                                .liveLens(browser, motion: lens, spills: .vertical)
                                 .onAppear {
                                     revealedSpace = browser.spaceID
                                     reveal(reader, in: geo.size.width)
                                 }
                                 .onChange(of: row.overflowing) { _, _ in reveal(reader, in: geo.size.width) }
                                 .onChange(of: row.overflowing, initial: true) { _, now in TabBar.scrolls = now }
+                                .onChange(of: row.overflowing, initial: true) { _, now in browser.topRun.overflowing = now }
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { browser.topRun.frame = $0 }
+                                .onDisappear { browser.topRun = (.zero, false) }
                                 // Another space's run comes in on its tab,
                                 // not gliding there from where the last was.
                                 .onChange(of: browser.activeID) { _, _ in
@@ -280,7 +287,7 @@ struct TabBar: View {
                         // A newer Search waiting (UpdateNotice).
                         UpdateNoticePill(prefs: browser.prefs)
                         // Only while a download is running, and a moment after.
-                        FetchDoor(browser: browser, fetches: browser.fetches)
+                        FetchDoor(browser: browser, gauge: browser.gauge)
                         ExtensionSlot(browser: browser, puzzle: !browser.prefs.hidesExtensionsDoor)
                         if !browser.prefs.navigationLeft, browser.prefs.helmDoors > 0 {
                             Helm(browser: browser).padding(.trailing, 8)
@@ -385,7 +392,7 @@ struct TabBar: View {
             let space = browser.spaces[index]
             let row = space.id == browser.spaceID
                 ? Parked(tabs: browser.tabs, active: browser.activeID, splits: browser.splits)
-                : browser.parked[space.id] ?? Parked(tabs: [], active: nil)
+                : browser.arrivingRow(space.id)
             let groupsOn = browser.prefs.usesTabGroups
             // Its groups as they were left, folded or not (see Parked.drawn):
             // drawn flat, a folded group's tabs came out for the swipe.
@@ -491,7 +498,8 @@ struct TabBar: View {
                               space: "strip", onDropTab: { source, point in drop(source, at: point) },
                               groupDestination: { source, point in destination(source, at: point) },
                               loose: group == nil && browser.prefs.usesTabGroups && tab.pin == nil ? looseFrames : nil,
-                              outside: { browser.dragOut(tab) }, browser: browser, tab: tab,
+                              outside: { lifted in browser.dragOut(tab, at: TabDrag.shared.pointer(in: browser), tearing: lifted) },
+                              browser: browser, tab: tab,
                               holding: { carrying = $0 }) {
                 if browser.prefs.usesTabGroups && tab.pin == nil {
                     browser.move(tab, within: group, to: $0)
@@ -835,14 +843,32 @@ struct Helm: View {
             Helm.stack(vertical) {
                 // Each can be hidden in Settings › Appearance (idea 815).
                 if !browser.prefs.hidesBack {
-                    Door(icon: "chevron.left", help: "Back", shortcut: "tabs.back", held: { Rewind.menu(tab, back: true) }) { browser.back() }
-                        .disabled(!back)
-                        .opacity(back ? 1 : Helm.dimmed)
+                    Door(icon: "chevron.left", help: "Back", shortcut: "tabs.back", held: { Rewind.menu(tab, back: true, in: browser) }) {
+                        browser.backClick(from: tab)
+                    }
+                    .overlay {
+                        if back {
+                            MiddleClick {
+                                _ = browser.openHistoryStep(back: true, from: tab, foreground: NSEvent.modifierFlags.contains(.shift))
+                            }
+                        }
+                    }
+                    .disabled(!back)
+                    .opacity(back ? 1 : Helm.dimmed)
                 }
                 if !browser.prefs.hidesForward {
-                    Door(icon: "chevron.right", help: "Forward", shortcut: "tabs.forward", held: { Rewind.menu(tab, back: false) }) { browser.forward() }
-                        .disabled(!forward)
-                        .opacity(forward ? 1 : Helm.dimmed)
+                    Door(icon: "chevron.right", help: "Forward", shortcut: "tabs.forward", held: { Rewind.menu(tab, back: false, in: browser) }) {
+                        browser.forwardClick(from: tab)
+                    }
+                    .overlay {
+                        if forward {
+                            MiddleClick {
+                                _ = browser.openHistoryStep(back: false, from: tab, foreground: NSEvent.modifierFlags.contains(.shift))
+                            }
+                        }
+                    }
+                    .disabled(!forward)
+                    .opacity(forward ? 1 : Helm.dimmed)
                 }
                 // Reload, or stop while it is still coming.
                 if !browser.prefs.hidesReload {
@@ -881,14 +907,22 @@ struct Helm: View {
 /// a page behind.
 @MainActor
 enum Rewind {
-    static func menu(_ tab: Tab, back: Bool) -> NSMenu? {
+    static func menu(_ tab: Tab, back: Bool, in browser: Browser? = nil) -> NSMenu? {
         let pages = tab.pages(back: back)
         guard !pages.isEmpty else { return nil }
         let menu = NSMenu()
         menu.autoenablesItems = false
         for page in pages {
             let title = page.title.flatMap { $0.isEmpty ? nil : $0 } ?? page.url.host() ?? page.url.absoluteString
-            let item = Pick(title: title) { [weak tab] in tab?.go(to: page) }
+            let item = Pick(title: title) { [weak tab, weak browser] in
+                guard let tab else { return }
+                let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+                if flags.contains(.command), let browser {
+                    _ = browser.openHistoryURL(page.url, from: tab, foreground: flags.contains(.shift))
+                } else {
+                    tab.go(to: page)
+                }
+            }
             item.toolTip = page.url.absoluteString
             if let image = Favicons.shared.cached(for: page.url, shy: tab.shy)?.copy() as? NSImage {
                 image.size = NSSize(width: 16, height: 16)
@@ -896,6 +930,8 @@ enum Rewind {
             } else {
                 item.image = NSImage(systemSymbolName: "globe", accessibilityDescription: nil)
             }
+            // Each page's site, as the tabs show it.
+            item.showImageAlways()
             menu.addItem(item)
         }
         return menu
@@ -1004,6 +1040,7 @@ private struct TabPill: View, Equatable {
         if tab.bench && !tab.agent { room -= Metrics.tabGlyph + Metrics.tabSpacing }
         if tab.shy { room -= Metrics.tabGlyph + Metrics.tabSpacing }
         if tab.recording { room -= Metrics.tabGlyph + Metrics.tabSpacing }
+        room -= CGFloat(CaptureSign.count(tab)) * (Metrics.tabGlyph + Metrics.tabSpacing)
         if !tab.blockedPopups.isEmpty { room -= Metrics.tabSign + Metrics.tabSpacing }
         if tab.translation != nil { room -= Metrics.tabSign + Metrics.tabSpacing }
         return room
@@ -1025,7 +1062,7 @@ private struct TabPill: View, Equatable {
     /// whatever Dim sleeping tabs says, as its row in the column is, so a
     /// press on its minus is seen to have done something (idea 950).
     private var dim: Bool {
-        (prefs.dimsSleepingTabs || browser.group(of: tab) != nil) && tab.asleep && !live && !hovering
+        (prefs.dimsSleepingTabs || browser.group(of: tab) != nil) && tab.looksAsleep && !live && !hovering
     }
     /// Its cross closes it, in a group as anywhere (idea 1412); putting a
     /// grouped tab's page away is ⌘W and the tab's menu.
@@ -1052,17 +1089,18 @@ private struct TabPill: View, Equatable {
                         // letter or icon comes back once it is there.
                         Ring(size: 11)
                     } else if prefs.glyph == .icons, let icon = tab.icon {
-                        Mark(icon: icon, letter: tab.pin ?? "", size: 16, dim: tab.asleep,
+                        Mark(icon: icon, letter: tab.pin ?? "", size: 16, dim: tab.looksAsleep,
                              contrast: prefs.highContrastText, backdrop: true)
                     } else {
                         Text(tab.pin ?? "")
                             .font(.system(size: 12, weight: .medium))
                             // A pin holding no page is still there and still
                             // yours; it just isn't costing anything.
-                            .foregroundStyle(colour.opacity(tab.asleep ? 0.45 : 1))
+                            .foregroundStyle(colour.opacity(tab.looksAsleep ? 0.45 : 1))
                     }
                 }
                 .frame(width: 16, height: 16)
+                .modifier(SleepMoon(visible: tab.showsSleepMoon && !lettering && shortcutNumbers[tab.id] == nil))
                 // What its page counts as waiting (UnreadBadge): a pin shows
                 // no title to say it in.
                 .unreadBadge(prefs.showsPinCounts && !lettering && shortcutNumbers[tab.id] == nil ? tab.unread : nil, icon: 16,
@@ -1115,8 +1153,7 @@ private struct TabPill: View, Equatable {
                 browser.select(tab)
             }
         })
-        .modifier(ModifiedTabClick { if !editing { browser.extendTabSelection(to: tab, modifiers: $0) } })
-        .modifier(OptionClick { if !editing { browser.optionClick(tab) } })
+        .modifier(ModifiedTabClick(browser: browser, tab: tab, enabled: !editing))
         .overlay { MiddleClick(act: close) }
         .onHover { hovering = $0 }
         // The dwell starts again each time the tab becomes the one you're
@@ -1164,8 +1201,9 @@ private struct TabPill: View, Equatable {
                 } else if nav.loading {
                     Ring()
                 } else {
-                    Mark(icon: prefs.glyph == .icons ? tab.icon : nil, letter: tab.monogram, size: 15, dim: tab.asleep,
+                    Mark(icon: prefs.glyph == .icons ? tab.icon : nil, letter: tab.monogram, size: 15, dim: tab.looksAsleep,
                          contrast: prefs.highContrastText)
+                        .modifier(SleepMoon(visible: tab.showsSleepMoon))
                         .overlay(alignment: .bottomTrailing) { AgentMark(tab: tab) }
                 }
             }
@@ -1193,6 +1231,7 @@ private struct TabPill: View, Equatable {
                 if !tab.isBlank {
                     Mark(icon: prefs.glyph == .icons ? tab.icon : nil, letter: tab.monogram, size: Metrics.tabMark, dim: dim,
                          contrast: prefs.highContrastText)
+                        .modifier(SleepMoon(visible: tab.showsSleepMoon))
                         .overlay(alignment: .bottomTrailing) { AgentMark(tab: tab) }
                 }
                 if tab.bench, !tab.agent {
@@ -1215,6 +1254,9 @@ private struct TabPill: View, Equatable {
                         .foregroundStyle(colour.opacity(0.8))
                         .help("Recording")
                 }
+                // The camera and the microphone the page has, each to pause
+                // (CaptureSign.swift).
+                CaptureSign(tab: tab, colour: colour)
                 // A window the page asked for was refused (BlockedPopups).
                 PopupSign(browser: browser, tab: tab, colour: colour)
                 // The page is translated (Translate.swift).
@@ -1293,7 +1335,9 @@ private struct TabPill: View, Equatable {
                 // A pinned square among the faint grey of the others: the
                 // darker grey the column's live pin wears too. Under a pane
                 // of Liquid Glass, the glass is a tab's ground.
-                Rectangle().fill(pinned ? greys.pinLive : (liquid ? Color.clear : greys.wash))
+                // A tab down to its mark is a square among squares too:
+                // in a dark window it takes that darker grey (Greys.markLive).
+                Rectangle().fill(pinned ? greys.pinLive : (liquid ? Color.clear : compact ? greys.markLive : greys.wash))
                 // Not on a pinned square, nor a tab down to its mark. Thirty
                 // points of grey filling from the left behind a single letter
                 // says nothing about anything — it needs the width of a title
@@ -1371,9 +1415,11 @@ struct Carried: ViewModifier {
     /// Given to a tab in no group: where it is drawn is kept there, for a
     /// tab carried out of a group to land beside it (#1009).
     var loose: LooseFrames? = nil
-    /// Let go outside the window: true when the tab was taken elsewhere —
-    /// another window, or a new one (see Browser.dragOut).
-    var outside: (() -> Bool)? = nil
+    /// Let go outside the window, or lifted off the row (true: out of the
+    /// row across the top, or out to the side of the column) and let go
+    /// over the page: true when the tab was taken
+    /// elsewhere — another window, or a new one (see Browser.dragOut).
+    var outside: ((_ lifted: Bool) -> Bool)? = nil
     var browser: Browser? = nil
     var tab: Tab? = nil
     /// Carried over another block that would take it — the pins, for a
@@ -1518,7 +1564,7 @@ struct Carried: ViewModifier {
                                     }
                                 case .outside:
                                     catchUp(browser: browser, at: value.location)
-                                    if !browser.dragOut(source, at: finished.point) {
+                                    if !browser.dragOut(source, at: finished.point, tearing: lifted) {
                                         if let onDropTab { onDropTab(source, value.location) }
                                         else if source.id == tab.id { onDrop?(value.location) }
                                     }
@@ -1526,7 +1572,7 @@ struct Carried: ViewModifier {
                                     if reordered { move(from) }
                                 }
                             }
-                        } else if land?(value.location) != true, outside?() != true {
+                        } else if land?(value.location) != true, outside?(lifted) != true {
                             if let onDropTab, let tab { onDropTab(tab, value.location) }
                             else { onDrop?(value.location) }
                         }
@@ -1810,6 +1856,11 @@ struct TabAddressField: NSViewRepresentable {
             addressField.pasteAndGo = { [weak coordinator = context.coordinator] url in
                 coordinator?.browser.commitTabEdit(address: url)
             }
+            addressField.copyExpandedAddress = { [weak coordinator = context.coordinator] text, selection in
+                guard let coordinator, let id = coordinator.tab,
+                      let page = coordinator.browser.tabs.first(where: { $0.id == id })?.address else { return nil }
+                return Address.copied(text, selection: selection, from: page)
+            }
         }
         field.isBordered = false
         field.drawsBackground = false
@@ -2066,6 +2117,7 @@ struct TabMenu: View {
         .disabled(picked.allSatisfy { browser.awake(because: $0, byHand: true) != nil })
         Divider()
         Button("Close \(count) Tabs") { browser.closePickedTabs() }
+            .disabled(!picked.contains { browser.canClose($0) })
         Button("Close Other Tabs") { browser.closeOthers(but: picked) }
             .disabled(browser.tabs.count <= count)
     }
@@ -2273,10 +2325,7 @@ struct TabMenu: View {
         }
         Divider()
         Button("Rename") { browser.beginTabRename(tab) }
-        Button("Duplicate") {
-            browser.select(tab)
-            browser.duplicate()
-        }
+        Button("Duplicate") { browser.duplicate(tab) }
         .disabled(!tab.isWeb)
         // Settings › Bookmarks from the right-click menu: this tab's page,
         // as ⇧⌘B does for the tab in front, or its card once it is kept.
@@ -2294,18 +2343,15 @@ struct TabMenu: View {
         Button("Site Information…") { browser.showSiteInformation(tab) }
             .disabled(!Browser.offersSiteInformation(tab))
         Button("Copy Address") {
-            browser.select(tab)
-            browser.copyAddress()
+            browser.copyAddress(of: tab)
         }
         .disabled(!tab.isWeb)
         Button("Copy as Markdown Link") {
-            browser.select(tab)
-            browser.copyMarkdownLink()
+            browser.copyMarkdownLink(of: tab)
         }
         .disabled(!tab.isWeb)
         Button("Copy Clean Link") {
-            browser.select(tab)
-            browser.copyCleanLink()
+            browser.copyCleanLink(of: tab)
         }
         .disabled(!tab.isWeb)
         Button("Share…") { browser.share(tab, atPointer: true) }
@@ -2315,14 +2361,12 @@ struct TabMenu: View {
                 .disabled(!tab.isWeb || tab.shy)
         }
         Button(tab.muted ? "Unmute Tab" : "Mute Tab") { tab.toggleMute() }
+        CaptureMenuItems(tab: tab)
         // Its page let go of now, as it would be after half an hour unseen:
         // the row keeps its title and picture, and it loads again when gone
         // to. Not the tab on screen, nor one that has to stay awake (#310).
-        Button("Put to Sleep") {
-            browser.sleep(tab, byHand: true) { outcome in
-                if outcome != "asleep" { browser.announce("Stays awake: \(outcome)") }
-            }
-        }
+        // Something typed asks first (idea 1654).
+        Button("Put to Sleep") { browser.sleepByHand(tab) }
         .disabled(browser.awake(because: tab, byHand: true) != nil)
         Divider()
         if browser.putsAway(tab) {
@@ -2332,9 +2376,12 @@ struct TabMenu: View {
             Button("Close Tab") { browser.close(tab) }
         } else {
             Button("Close Tab", action: close)
+                .disabled(!browser.canClose(tab))
         }
         Button("Close Other Tabs") { browser.closeOthers(but: tab) }
             .disabled(browser.tabs.count < 2)
+        Button(browser.prefs.sidebar ? "Close Tabs Above" : "Close Tabs to the Left") { browser.closeTabsAbove(tab) }
+            .disabled(browser.tabsAbove(tab).isEmpty)
         Button(browser.prefs.sidebar ? "Close Tabs Below" : "Close Tabs to the Right") { browser.closeTabsBelow(tab) }
             .disabled(browser.tabsBelow(tab).isEmpty)
         // ⌘⇧T, and the History menu's Recently Closed, where few think to
@@ -2472,22 +2519,36 @@ struct Give: ViewModifier {
     }
 }
 
-/// A modified tap selects tabs; a drag stays with the row's drag gesture.
+/// A modified tap acts on the tab without bringing it forward on press.
+/// A drag stays with the row's drag gesture.
 struct ModifiedTabClick: ViewModifier {
-    let act: (NSEvent.ModifierFlags) -> Void
+    let browser: Browser
+    let tab: Tab
+    var enabled = true
+    var allowsOptionActions = true
 
     func body(content: Content) -> some View {
-        content.simultaneousGesture(TapGesture().onEnded {
-            let modifiers = TabClick.flags
-            if !modifiers.intersection([.command, .shift]).isEmpty { act(modifiers) }
+        _ = TabClick.watching
+        return content.simultaneousGesture(TapGesture().onEnded {
+            guard enabled else { return }
+            let modifiers = TabClick.flags.intersection([.command, .shift, .option, .control])
+            switch modifiers {
+            case [.option, .shift]:
+                guard allowsOptionActions else { return }
+                browser.sleepFromClick(tab)
+            case .option:
+                if allowsOptionActions { browser.optionClick(tab) }
+            default:
+                if !modifiers.intersection([.command, .shift]).isEmpty {
+                    browser.extendTabSelection(to: tab, modifiers: modifiers)
+                }
+            }
         })
     }
 }
 
 /// The keys held with the click a tab is answering, read the same way by
-/// the press, the click and the modified clicks, so they agree on a click:
-/// one with ⌥ is OptionClick's, one with ⌘ or ⇧ ModifiedTabClick's. The
-/// click's own keys, as the app was handed it: a tap gesture ends after
+/// the press, the click and the modified click. A tap gesture ends after
 /// AppKit has let go of its event, so NSApp.currentEvent is gone by then.
 /// Only a click just made counts (`fresh`); otherwise the keys held now.
 @MainActor
@@ -2526,21 +2587,6 @@ enum TabClick {
 
     /// For tests: no click remembered.
     static func forget() { last = nil; down = nil }
-}
-
-/// ⌥ and the click, nothing else held: Split View (Browser.optionClick).
-/// Beside the tab's other gestures, as ModifiedTabClick is, so a pin that
-/// answers only a double click still hears it once; those gestures and the
-/// press (TabPress) leave a click with ⌥ to this one.
-struct OptionClick: ViewModifier {
-    let act: () -> Void
-
-    func body(content: Content) -> some View {
-        _ = TabClick.watching
-        return content.simultaneousGesture(TapGesture().onEnded {
-            if TabClick.flags.intersection([.command, .shift, .option, .control]) == .option { act() }
-        })
-    }
 }
 
 /// One gesture or the other, never the two together.

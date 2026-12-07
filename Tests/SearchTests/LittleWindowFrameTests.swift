@@ -37,6 +37,48 @@ final class LittleWindowFrameTests: XCTestCase {
         XCTAssertTrue(joining.contains(.fullScreenAuxiliary))
     }
 
+    /// Brought forward alone (idea 1675): the app's activation brought
+    /// every window of it, a browser window over the app the link came
+    /// from, which seemed gone.
+    func testComesForwardWithoutTheBrowsersWindows() {
+        XCTAssertFalse(Links.aloneActivation.contains(.activateAllWindows))
+    }
+
+    func testExternalLinkReusesASmallWindowOnlyWhenEnabled() throws {
+        let server = try LocalPageServer(["/": .init(type: "text/html", body: "<title>Link</title>")])
+        defer { server.stop() }
+        let url = server.url("/")
+        let browser = Browser(record: WindowRecord())
+        let window = NSWindow(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        browser.window = window
+        Browsers.register(browser)
+        defer { Browsers.discard(browser); browser.window = nil }
+
+        let prefs = browser.prefs
+        let saved = (prefs.linksFindTabs, prefs.littleLinks, prefs.asksSpaceForLinks)
+        defer { (prefs.linksFindTabs, prefs.littleLinks, prefs.asksSpaceForLinks) = saved }
+        prefs.linksFindTabs = true
+        prefs.asksSpaceForLinks = false
+
+        let blank = browser.newTab()
+        let matchingTab = browser.open(url, foreground: false)
+        LittleWindow.show(url, for: browser, front: false)
+        let little = try XCTUnwrap(LittleWindow.all.last)
+        defer { little.close() }
+
+        prefs.littleLinks = false
+        Links.arrived(url)
+        XCTAssertEqual(browser.activeID, matchingTab.id)
+        XCTAssertNotEqual(LittleWindow.fronted, little.tab.id)
+
+        browser.select(blank)
+        prefs.littleLinks = true
+        Links.arrived(url)
+        XCTAssertEqual(browser.activeID, blank.id)
+        XCTAssertEqual(LittleWindow.fronted, little.tab.id)
+    }
+
     func testPreviewRemembersItsSizeAndPositionAfterClosing() throws {
         let saved = Store.settings.object(forKey: "little.frame")
         defer { Store.settings.set(saved, forKey: "little.frame") }

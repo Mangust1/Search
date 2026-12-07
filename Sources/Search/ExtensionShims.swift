@@ -57,7 +57,7 @@ enum ExtensionShims {
     nonisolated static let stamp = ".search-shim"
     /// Raised when `prepare` changes what it does to a package, so that
     /// extensions prepared before are prepared again.
-    nonisolated private static let preparation = "8"
+    nonisolated private static let preparation = "9"
     nonisolated static let version: String = {
         SHA256.hash(data: Data((script + PasskeyRelay.page + preparation).utf8)).prefix(8).map { String(format: "%02x", $0) }.joined() + (Store.testing ? "-test" : "")
     }()
@@ -389,13 +389,46 @@ enum ExtensionShims {
     /// matches: uBlock Origin Lite's block of a site's own `.bundle.js`
     /// when the server answers with an anti-adblock header took every
     /// webpack bundle GitLab serves, and its pages stayed empty.
+    ///
+    /// A rule that sends a site's own audio, loaded as `media`, to a
+    /// stand-in, on a site whose music WebKit plays through its own HLS
+    /// (`ownAudioSites`). In Chrome, Spotify's web player decrypts with
+    /// Widevine and feeds its music through Media Source Extensions: the
+    /// files are fetched (`xmlhttprequest`), and uBlock Origin Lite's
+    /// `||scdn.co/audio/$media,redirect=noop-1s.mp4,domain=open.spotify.com`
+    /// and its siblings only ever meet an ad played from a plain `src`.
+    /// WebKit has FairPlay, for which the player hands the media element an
+    /// HLS playlist instead, and the element loads every segment of the song
+    /// itself, as `media`, from those same paths: each went to the one
+    /// second of silence, the player stayed greyed out at -:-- (#1892).
+    /// Rules on the ad servers themselves (`requestDomains`) are kept.
     nonisolated static func misreadByWebKit(_ rule: [String: Any]) -> Bool {
         guard let condition = rule["condition"] as? [String: Any] else { return false }
         if condition["responseHeaders"] != nil || condition["excludedResponseHeaders"] != nil { return true }
+        if takesOwnAudio(rule) { return true }
         guard condition["regexFilter"] is String, condition["requestDomains"] != nil,
               let type = (rule["action"] as? [String: Any])?["type"] as? String
         else { return false }
         return type == "redirect" || type == "modifyHeaders"
+    }
+
+    /// Sites whose music WebKit plays as HLS that the media element loads
+    /// itself, from paths a blocker's ad rules name (see misreadByWebKit).
+    /// Named exactly as a rule lists them.
+    nonisolated static let ownAudioSites = ["open.spotify.com", "spotify.com"]
+
+    /// A redirect or block, `media` only, for pages of `ownAudioSites` and
+    /// no other site, on an `/audio/` path: that is the song itself in
+    /// WebKit. An allow, or a list naming any other site too, is kept.
+    nonisolated static func takesOwnAudio(_ rule: [String: Any]) -> Bool {
+        guard let type = (rule["action"] as? [String: Any])?["type"] as? String, type == "redirect" || type == "block",
+              let condition = rule["condition"] as? [String: Any],
+              let types = condition["resourceTypes"] as? [String], types == ["media"],
+              let sites = condition["initiatorDomains"] as? [String], !sites.isEmpty,
+              sites.allSatisfy({ ownAudioSites.contains($0) })
+        else { return false }
+        let pattern = (condition["urlFilter"] as? String) ?? (condition["regexFilter"] as? String) ?? ""
+        return pattern.contains("/audio/")
     }
 
     /// The rulesets a manifest declares, without the rules WebKit would
@@ -410,6 +443,7 @@ enum ExtensionShims {
             guard let name = resource["path"] as? String, let url = inside(name, of: folder),
                   let data = try? Data(contentsOf: url),
                   data.range(of: Data("ResponseHeaders".utf8)) != nil || data.range(of: Data("responseHeaders".utf8)) != nil
+                    || ownAudioSites.contains(where: { data.range(of: Data($0.utf8)) != nil })
                     || (data.range(of: Data("regexFilter".utf8)) != nil && data.range(of: Data("requestDomains".utf8)) != nil),
                   let rules = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
             else { continue }
@@ -420,6 +454,41 @@ enum ExtensionShims {
             try? written.write(to: url, options: .atomic)
         }
     }
+
+    /// The request-header rules of each ruleset a manifest declares, by its
+    /// id, with the allow rules beside them that can outrank them: what the
+    /// shim hands over with the extension's own fetches the browser sends
+    /// (see headerRules there). A ruleset's file is read only when it has
+    /// the word in it, so a blocker's lists of tens of megabytes cost a
+    /// search, not a parse; a ruleset without any is left out.
+    nonisolated static func staticHeaderRules(_ manifest: [String: Any], in folder: URL) -> [String: [[String: Any]]] {
+        guard let dnr = manifest["declarative_net_request"] as? [String: Any],
+              let resources = dnr["rule_resources"] as? [[String: Any]] else { return [:] }
+        var sets: [String: [[String: Any]]] = [:]
+        for resource in resources {
+            guard let set = resource["id"] as? String, let name = resource["path"] as? String,
+                  let url = inside(name, of: folder),
+                  let data = try? Data(contentsOf: url), data.range(of: Data("requestHeaders".utf8)) != nil,
+                  let rules = (try? JSONSerialization.jsonObject(with: data)) as? [Any]
+            else { continue }
+            var kept: [[String: Any]] = []
+            var headers = false
+            for case let rule as [String: Any] in rules {
+                guard let action = rule["action"] as? [String: Any], let type = action["type"] as? String else { continue }
+                if type == "modifyHeaders", action["requestHeaders"] is [Any] {
+                    headers = true
+                    kept.append(rule)
+                } else if type == "allow" {
+                    kept.append(rule)
+                }
+            }
+            if headers { sets[set] = kept }
+        }
+        return sets
+    }
+
+    /// staticHeaderRules for each extension, read once per version.
+    private static var staticHeaders: [String: (version: String, sets: [String: [[String: Any]]])] = [:]
 
     nonisolated private static let scriptTagExpression = try! NSRegularExpression(pattern: #"<script\b([^>]*)>\s*</script>"#, options: [.caseInsensitive])
     nonisolated private static let moduleTypeExpression = try! NSRegularExpression(pattern: #"\btype\s*=\s*["']?module\b"#, options: [.caseInsensitive])
@@ -997,14 +1066,18 @@ enum ExtensionShims {
       // gathered behind a single one of WebKit's that follows Chrome's rule.
       const worker = typeof ServiceWorkerGlobalScope !== "undefined" && root instanceof ServiceWorkerGlobalScope;
       // The extension's declarativeNetRequest rules that change request
-      // headers, as it wrote them ("updateSessionRules:<id>" and
-      // "updateDynamicRules:<id>"). WebKit applies them to its own requests,
+      // headers, as it wrote them ("updateSessionRules:<id>",
+      // "updateDynamicRules:<id>", and "static:<ruleset>:<id>" for its
+      // manifest's rulesets). WebKit applies them to its own requests,
       // but not to the extension's fetches the browser sends
       // (ExtensionFetch), which then went without them: VOT's translation
       // request lost the headers its rule sets for its service, and was
       // refused. Those are handed over with each such fetch; the browser
       // applies what matches, only to an address the extension has.
       const headerRules = new Map();
+      // Its manifest's own rulesets' header rules ("static:<ruleset>:<id>"),
+      // being read: a fetch waits for them (see staticHeaderRules).
+      let staticHeadersRead = Promise.resolve();
       // Chrome tells an extension of its own requests too: a webRequest
       // listener in its worker hears the worker's fetch, tab -1. WebKit
       // tells of the requests tabs make, and one the browser sends for the
@@ -1492,6 +1565,7 @@ enum ExtensionShims {
             if (request.method !== "GET" && request.method !== "HEAD") {
               try { body = encode(new Uint8Array(await request.arrayBuffer())); } catch (e) { return original.apply(self, args); }
             }
+            await staticHeadersRead;
             const number = ++sequence, id = number + "-" + Math.random().toString(36).slice(2);
             const hello = { fetch: id, url: request.url, method: request.method, headers: [...request.headers], body,
                             redirect: request.redirect, userAgent: navigator.userAgent, credentials, popup: popupPage,
@@ -3944,6 +4018,13 @@ enum ExtensionShims {
       const misread = (r) => {
         const c = r && r.condition, type = r && r.action && r.action.type;
         if (c && (c.responseHeaders !== undefined || c.excludedResponseHeaders !== undefined)) return true;
+        // A site's own audio as `media`: the song itself in WebKit (#1892,
+        // takesOwnAudio in ExtensionShims.swift).
+        if (c && (type === "redirect" || type === "block")
+          && Array.isArray(c.resourceTypes) && c.resourceTypes.length === 1 && c.resourceTypes[0] === "media"
+          && Array.isArray(c.initiatorDomains) && c.initiatorDomains.length > 0
+          && c.initiatorDomains.every((d) => d === "open.spotify.com" || d === "spotify.com")
+          && String(c.urlFilter || c.regexFilter || "").includes("/audio/")) return true;
         return !!(c && typeof c.regexFilter === "string" && c.requestDomains !== undefined
           && (type === "redirect" || type === "modifyHeaders"));
       };
@@ -4010,8 +4091,45 @@ enum ExtensionShims {
       // are often of this shape.
       const pinToSite = (r) => {
         const c = r.condition, redirect = r.action && r.action.redirect;
-        if (!Array.isArray(c.requestDomains) || c.excludedRequestDomains || (redirect && redirect.regexSubstitution)) return null;
+        if (!Array.isArray(c.requestDomains) || c.excludedRequestDomains) return null;
         const re = c.regexFilter;
+        // `^https?://update.greasyfork\.org/…` names its host already: where
+        // that host is one of the sites listed, or under one, the list adds
+        // nothing and is let go. A dot left bare there would match any
+        // character, so it is written `\.`, and the pattern matches no host
+        // the list didn't name. A port written out stays as it is. Nothing
+        // goes in front, so a substitution's \0 to \9 name what they did.
+        // Tampermonkey catches script links with rules of this shape (#1975).
+        // An alternative outside any group, or a slash made optional, would
+        // reach hosts past the one named: such a pattern isn't pinned.
+        const named = /^(\^(?:\(\?:[a-z?|]+\)|[a-z?]+):(?:\/\/|\\\/\\\/))([a-z0-9-]+(?:\\?\.[a-z0-9-]+)*)(?=(?::[0-9]+)?(?:\/|\\\/)(?![?*+{]))/i.exec(re);
+        const alternates = (tail) => {
+          let depth = 0;
+          for (let k = 0; k < tail.length; k++) {
+            const ch = tail[k];
+            if (ch === "\\") { k++; continue; }
+            if (ch === "[") {
+              k++;
+              if (tail[k] === "^") k++;
+              while (k < tail.length && tail[k] !== "]") { if (tail[k] === "\\") k++; k++; }
+              continue;
+            }
+            if (ch === "(") depth++;
+            else if (ch === ")") depth--;
+            else if (ch === "|" && depth <= 0) return true;
+          }
+          return false;
+        };
+        if (named && !alternates(re.slice(named[0].length))) {
+          const host = named[2].replace(/\\\./g, ".").toLowerCase();
+          const listed = c.requestDomains.some((site) => typeof site === "string" && site
+            && (host === site.toLowerCase() || host.endsWith("." + site.toLowerCase())));
+          if (listed && !host.split(".").includes("")) {
+            const { requestDomains, ...rest } = c;
+            return { ...r, condition: { ...rest, regexFilter: named[1] + named[2].replace(/\\?\./g, "\\.") + re.slice(named[0].length) } };
+          }
+        }
+        if (redirect && redirect.regexSubstitution) return null;
         // An alternative (`a|b`) would sit outside the prefix and match
         // anywhere once the list is let go: such a rule stays left out.
         if (re.includes("|")) return null;
@@ -4265,11 +4383,37 @@ enum ExtensionShims {
       // Rules built: WebKit compiled every one of them in the app, and what
       // it took is given back (Trim.swift).
       const built = () => { try { native("memory.rulesBuilt", []).catch(() => {}); } catch (x) {} };
+      // The header rules of the rulesets its manifest declares, the ones
+      // enabled now. The extension's own rules apply to its own requests in
+      // Chrome whether it declared them in its manifest or added them since:
+      // iCloud Hide My Email's rules.json sets Origin to www.icloud.com on
+      // its call to iCloud's validate, which without it was refused (421)
+      // and took every iCloud session cookie with its answer, so the
+      // icloud.com tab was signed out a second after signing in (#2022).
+      const readStaticHeaders = () => {
+        if (!dnr || !((manifest && manifest.declarative_net_request) || {}).rule_resources) return Promise.resolve();
+        // A fetch waits on this: never for more than two seconds.
+        const late = new Promise((resolve) => setTimeout(resolve, 2000));
+        return Promise.race([late, native("dnr.staticHeaderRules", []).then((sets) => {
+          if (!sets || !Object.keys(sets).length) return;
+          return Promise.resolve(typeof dnr.getEnabledRulesets === "function" ? dnr.getEnabledRulesets() : Object.keys(sets)).then((enabled) => {
+            for (const key of [...headerRules.keys()]) if (key.startsWith("static:")) headerRules.delete(key);
+            for (const set of enabled || []) {
+              for (const rule of sets[set] || []) {
+                if (headerRules.size >= 500) break;
+                headerRules.set("static:" + set + ":" + rule.id, rule);
+              }
+            }
+          });
+        }).catch(() => {})]);
+      };
+      staticHeadersRead = readStaticHeaders();
       if (dnr && typeof dnr.updateEnabledRulesets === "function") {
         const enable = dnr.updateEnabledRulesets.bind(dnr);
         put(dnr, "updateEnabledRulesets", (options, callback) => {
           const p = enable(options);
           p.then(built, () => {});
+          p.then(() => { staticHeadersRead = readStaticHeaders(); }, () => {});
           if (typeof callback !== "function") return p;
           p.then(() => callback(), (e) => withLastError(e, callback));
         });
@@ -4305,12 +4449,19 @@ enum ExtensionShims {
               if (/Unable to load declarativeNetRequest rules/.test(String(e && e.message)) && Array.isArray(opts.addRules) && left > 0) {
                 const excluding = (r) => { const c = r && r.condition; return !!(c && (c.excludedRequestDomains || c.excludedInitiatorDomains || c.excludedDomains)); };
                 const narrowing = (r) => { const c = r && r.condition; return !!(c && (c.requestDomains || c.initiatorDomains || c.domains)); };
-                if (opts.addRules.some(excluding) && opts.addRules.some(narrowing)) {
-                  for (const rule of opts.addRules.filter(excluding)) {
+                // Nor a pattern for all but some sites beside any other rule:
+                // Tampermonkey's site rules name their host in the pattern
+                // and come without their list now (pinToSite), and its rule
+                // for any .user.js link still took them all down (#1975).
+                const regexExcluding = (r) => excluding(r) && typeof r.condition.regexFilter === "string";
+                const away = opts.addRules.some(excluding) && opts.addRules.some(narrowing) ? excluding
+                  : opts.addRules.some(regexExcluding) ? regexExcluding : null;
+                if (away) {
+                  for (const rule of opts.addRules.filter(away)) {
                     const kind = rule && rule.action && rule.action.type || "?";
-                    try { native("debug.error", ["declarativeNetRequest: " + kind + " rule " + (rule && rule.id) + " left out — it excludes sites beside rules for given sites, which WebKit can't load together"]).catch(() => {}); } catch (x) {}
+                    try { native("debug.error", ["declarativeNetRequest: " + kind + " rule " + (rule && rule.id) + " left out: it excludes sites, and WebKit couldn't load it beside the other rules"]).catch(() => {}); } catch (x) {}
                   }
-                  return attempt({ ...opts, addRules: opts.addRules.filter((r) => !excluding(r)) }, left - 1);
+                  return attempt({ ...opts, addRules: opts.addRules.filter((r) => !away(r)) }, left - 1);
                 }
               }
               const at = /rule at index (\d+)/.exec(String(e && e.message));
@@ -4615,7 +4766,9 @@ enum ExtensionShims {
         const alarms = chrome.alarms, create = alarms.create.bind(alarms);
         put(alarms, "create", (...args) => {
           const callback = args.length && typeof args[args.length - 1] === "function" ? args.pop() : null;
-          if (!callback) return create(...args);
+          // Without one, a promise, as Chrome gives in MV3: WebKit gives
+          // nothing, and Claude's worker threw on create(…).catch.
+          if (!callback) return Promise.resolve(create(...args)).then(() => undefined);
           let made;
           try { made = Promise.resolve(create(...args)); } catch (e) { made = Promise.reject(e); }
           made.then(() => callback(), (e) => withLastError(e, callback));
@@ -4764,12 +4917,31 @@ enum ExtensionShims {
       // before it: the guard against WebKit's localStorage crash goes first
       // (see storageGuard; Fabric's clipper reloaded every page in a loop).
       // The extension's own files still run last, so the result is theirs.
-      if (!inContent && chrome.scripting && typeof chrome.scripting.executeScript === "function") {
-        const executeScript = chrome.scripting.executeScript.bind(chrome.scripting);
+      // chrome.scripting is mended where it is first there. An extension
+      // that has it only as an optional permission gets it later, from
+      // permissions.request, without its worker starting again: each mend
+      // goes on the namespace as soon as it shows up (see mendScripting,
+      // run again once a permission is added), or Trellus, which asks for
+      // it at setup, read its registrations back as WebKit holds them
+      // (idea 1601).
+      const scriptingMends = [];
+      const scriptingMended = new WeakSet();
+      const mendScripting = () => {
+        let s; try { s = chrome.scripting; } catch (e) { return; }
+        if (!s || typeof s !== "object" || scriptingMended.has(s)) return;
+        scriptingMended.add(s);
+        kept.add(s);
+        // The same object from now on, as for the namespaces held at start.
+        try { Object.defineProperty(chrome, "scripting", { value: s, configurable: true, writable: true, enumerable: true }); } catch (e) {}
+        for (const mend of scriptingMends) { try { mend(s); } catch (e) {} }
+      };
+      if (!inContent) scriptingMends.push((scripting) => {
+        if (typeof scripting.executeScript !== "function") return;
+        const executeScript = scripting.executeScript.bind(scripting);
         // WebKit answers with an entry for each file in each frame, so the
         // guard's own entries, which carry its mark, are taken out again.
         const mark = "\#(guardMark)";
-        put(chrome.scripting, "executeScript", (...args) => {
+        put(scripting, "executeScript", (...args) => {
           const injection = args[0];
           if (!injection || typeof injection !== "object" || !Array.isArray(injection.files) || !injection.files.length
               || String(injection.world || "ISOLATED").toUpperCase() === "MAIN"
@@ -4782,7 +4954,7 @@ enum ExtensionShims {
           if (!callback) return p;
           p.then((r) => callback(r), (e) => withLastError(e, callback));
         });
-      }
+      });
 
       // Tabs as Chrome describes them. Every tab has a groupId, which code
       // tests before anything else: -1 when in no group, and the group's
@@ -5157,6 +5329,10 @@ enum ExtensionShims {
       // than the extension's own onMessage. The list lives with the browser,
       // and is registered again whenever the worker starts.
       const scripting = chrome.scripting;
+      // WebKit's own, before it is wrapped below: the user scripts' list
+      // reads it unfiltered.
+      const rawRegistered = scripting && typeof scripting.getRegisteredContentScripts === "function"
+        ? scripting.getRegisteredContentScripts.bind(scripting) : null;
       // What an extension registers for a page's own world has Search's
       // passkey patch before it, as its manifest's do (see prepare): a
       // password manager keeps a reference to navigator.credentials as it
@@ -5164,7 +5340,7 @@ enum ExtensionShims {
       // same compatibility shim as manifest content scripts, before they
       // capture fetch or runtime methods. An update that names no world gets
       // the passkey patch too. The page's own world gets only that patch.
-      if (scripting) {
+      scriptingMends.push((scripting) => {
         const first = (scripts, updating) => Array.isArray(scripts) ? scripts.map((s) => {
           if (!s || !Array.isArray(s.js)) return s;
           const world = String(s.world || "").toUpperCase();
@@ -5181,7 +5357,45 @@ enum ExtensionShims {
             put(scripting, name, function (scripts, ...rest) { return original.call(scripting, first(scripts, name === "updateContentScripts"), ...rest); });
           }
         }
-      }
+        // Read back as the extension registered it: without the files put
+        // before its own, and without Search's own registrations for
+        // chrome.userScripts, which Chrome doesn't list here, and with the
+        // world named as Chrome names it. Trellus compares what it reads
+        // with what it asked for, js list and world included, and took the
+        // difference for a failed registration (idea 1601).
+        if (typeof scripting.getRegisteredContentScripts === "function") {
+          const raw = scripting.getRegisteredContentScripts.bind(scripting);
+          const added = new Set(["search-passkeys.js", "search-shim-content.js", "search-shim.js"]);
+          const bare = (list) => Array.isArray(list) ? list
+            .filter((s) => !(s && typeof s.id === "string" && s.id.startsWith("search-us-")))
+            .map((s) => {
+              if (!s || typeof s !== "object") return s;
+              const out = { ...s };
+              // WebKit reads the world back in lower case; Chrome as
+              // ExecutionWorld has it, "MAIN".
+              if (typeof s.world === "string") out.world = s.world.toUpperCase();
+              if (Array.isArray(s.js)) {
+                let i = 0;
+                while (i < s.js.length && added.has(s.js[i])) i++;
+                out.js = s.js.slice(i);
+              }
+              return out;
+            }) : list;
+          put(scripting, "getRegisteredContentScripts", function (filter, callback) {
+            if (typeof filter === "function") { callback = filter; filter = undefined; }
+            const read = Promise.resolve(filter === undefined ? raw() : raw(filter)).then(bare);
+            if (typeof callback !== "function") return read;
+            read.then((value) => callback(value), (e) => withLastError(e, callback));
+          });
+        }
+      });
+      mendScripting();
+      // Added later: mended there and then, in the worker and in every page
+      // of the extension's that hears of it.
+      try {
+        const added = chrome.permissions && chrome.permissions.onAdded;
+        if (added) (Object.getPrototypeOf(added).addListener || added.addListener).call(added, () => mendScripting());
+      } catch (e) {}
       const wantsUserScripts = (() => { try { return (runtime.getManifest().permissions || []).includes("userScripts"); } catch (e) { return false; } })();
       if (!chrome.userScripts && wantsUserScripts && scripting && typeof scripting.registerContentScripts === "function") {
         const tag = "search-us-";
@@ -5195,7 +5409,7 @@ enum ExtensionShims {
           world: script.world === "MAIN" ? "MAIN" : "ISOLATED",
           persistAcrossSessions: false,
         });
-        const registered = async () => (await scripting.getRegisteredContentScripts()).filter((s) => s.id.startsWith(tag));
+        const registered = async () => (await rawRegistered()).filter((s) => s.id.startsWith(tag));
         const list = () => native("userScripts.list", []).then((l) => l || []);
         const save = (l) => native("userScripts.save", [l]);
         const sync = async () => {
@@ -6461,7 +6675,7 @@ enum ExtensionShims {
             browser.history.forget()
             // As Clear History does: the pages icons were kept for go too.
             Favicons.shared.forgetAll()
-            Shared.forgetDownloadAddresses()
+            Shared.forgetDownloadAddresses(of: browser.profileID)
             return nil
 
         // MARK: downloads
@@ -6509,7 +6723,7 @@ enum ExtensionShims {
             }
             return nil
         case "downloads.showDefaultFolder":
-            NSWorkspace.shared.open(browser.prefs.downloads)
+            NSWorkspace.shared.open(browser.downloadsFolder)
             return nil
         case "downloads.erase":
             return []
@@ -6800,6 +7014,18 @@ enum ExtensionShims {
             return ["given": owner.sessionRulesGiven.contains(id),
                     "age": owner.loadedAt[id].map { Date().timeIntervalSince($0) } ?? 0,
                     "spilled": owner.sessionRulesSpilled.contains(id)]
+
+        // The request-header rules of its manifest's rulesets, by ruleset
+        // (see staticHeaderRules); the shim keeps those of the enabled ones.
+        case "dnr.staticHeaderRules":
+            let manifest = context.webExtension.manifest
+            let version = context.webExtension.version ?? ""
+            if let kept = staticHeaders[id], kept.version == version { return kept.sets }
+            let folder = Extensions.folder(for: id)
+            nonisolated(unsafe) let given = manifest
+            let sets = await Task.detached { staticHeaderRules(given, in: folder) }.value
+            staticHeaders[id] = (version, sets)
+            return sets
 
         // MARK: what went wrong inside
         case "debug.error":
@@ -7401,7 +7627,7 @@ enum ExtensionShims {
             // Tabs Backups kept copies of are history too, whatever the range.
             await MainActor.run { Backups.wipe() }
             for trace in browser.history.everything() where trace.last >= since { browser.history.forget(trace.key) }
-            Shared.forgetDownloadAddresses()
+            Shared.forgetDownloadAddresses(of: browser.profileID)
         }
     }
 

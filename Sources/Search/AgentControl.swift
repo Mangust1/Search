@@ -375,6 +375,40 @@ enum AgentRules {
         let name = String(String.UnicodeScalarView(text)).trimmingCharacters(in: .whitespaces)
         return name.isEmpty ? "A program" : String(name.prefix(40))
     }
+
+    /// A space's or a profile's name (or id) as hello gives it; empty when
+    /// it gives none.
+    static func asked(_ raw: Any?) -> String {
+        (raw as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The space an agent asked to work in: one of the profile it named, if
+    /// it named one, or that profile's home when it named no space. Nil
+    /// when there is no such space or profile; the agent isn't told which
+    /// until you have answered (see AgentControl.arrive).
+    @MainActor static func space(named: String, profile owner: String) -> Space? {
+        let profileID = owner.isEmpty ? nil : Scripting.profileID(for: owner)
+        if !owner.isEmpty, profileID == nil { return nil }
+        let spaces = Spaces.read().filter { profileID == nil || $0.profileID == profileID }
+        if named.isEmpty, let profileID {
+            let home = Spaces.home(of: profileID)
+            return spaces.first { $0.id == home } ?? spaces.first
+        }
+        return spaces.first { $0.id.uuidString == named.uppercased() }
+            ?? spaces.first { $0.name == named }
+            ?? spaces.first { $0.name.caseInsensitiveCompare(named) == .orderedSame }
+    }
+
+    /// What the question says was asked for: the space found, as Search
+    /// names it; or the words the agent gave, for one that isn't there.
+    @MainActor static func place(_ space: Space?, named: String, profile owner: String) -> String {
+        if let space {
+            let profile = Profiles.shared.profile(space.profileID).name
+            return "the space “\(space.name)”" + (Profiles.shared.several ? " of profile “\(profile)”" : "")
+        }
+        let of = owner.isEmpty ? "" : "profile “\(clientName(owner))”"
+        return named.isEmpty ? "the " + of : "the space “\(clientName(named))”" + (of.isEmpty ? "" : " of " + of)
+    }
 }
 
 /// How fast an agent's requests are taken: a few at once, then about five
@@ -419,6 +453,11 @@ final class AgentSession: ObservableObject, Identifiable {
     let program: String
     /// What it calls itself.
     @Published fileprivate(set) var client = ""
+    /// The space it asked to work in, as the question names it; nil when it
+    /// took the window in front.
+    @Published fileprivate(set) var askedFor: String?
+    /// That space, if it is there: gone to only once it is let in.
+    fileprivate var wanted: Space?
     @Published fileprivate(set) var consent = AgentConsent()
     /// The window it asked in, and works in.
     weak var browser: Browser?
@@ -508,12 +547,12 @@ final class AgentSession: ObservableObject, Identifiable {
 @MainActor
 final class AgentControl: ObservableObject {
     static let shared = AgentControl()
-    static let log = Logger(subsystem: "com.officecommun.search", category: "Agent")
+    nonisolated static let log = Logger(subsystem: "com.officecommun.search", category: "Agent")
 
     /// In a folder of its own beside the session file, 0700 and this
     /// user's: a test world's is its own.
-    static var folder: URL { Store.file("Agent") }
-    static var socket: URL { folder.appendingPathComponent("agent.sock") }
+    nonisolated static var folder: URL { Store.file("Agent") }
+    nonisolated static var socket: URL { folder.appendingPathComponent("agent.sock") }
     /// Past this much unsent, a client isn't reading, and is let go.
     static let most = 64 << 20
     /// After Don't Allow or Stop, no new question for this long.
@@ -556,7 +595,8 @@ final class AgentControl: ObservableObject {
     /// process's umask is left alone; the folder is what keeps others out
     /// between the socket being made and its mode set, and the mode is set
     /// on the socket itself, never through a link.
-    static func listen() -> Int32? {
+    /// Also the Apple Passwords keeper's (AppleKeeper.swift), in its own folder.
+    nonisolated static func listen(folder: URL = AgentControl.folder, socket: URL = AgentControl.socket) -> Int32? {
         let dir = folder.path, name = socket.lastPathComponent, path = socket.path
         try? FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
         if mkdir(dir, 0o700) != 0, errno != EEXIST { return nil }
@@ -958,6 +998,10 @@ final class AgentControl: ObservableObject {
 
     private func decide(allow: Bool, seesTabs: Bool, now: Date) {
         guard let session, session.consent.state == .asking, now.timeIntervalSince(session.asked) > 0.5 else { return }
+        // Let in only to a space that is there: one asked for that isn't
+        // (or went while you were asked) is answered as Don't Allow is, and
+        // a refusal remembers nothing, "Always allow" ticked or not.
+        let allow = allow && Self.reachable(session)
         session.consent.answer(allow: allow, seesTabs: seesTabs)
         Self.log.notice("\(allow ? "allowed" : "not allowed", privacy: .public)\(allow && seesTabs ? ", with your tabs" : "", privacy: .public)")
         // Remembered only as ticked, and only a program that can be: the
@@ -977,8 +1021,9 @@ final class AgentControl: ObservableObject {
         }
         let hello = session.hello
         session.hello = nil
-        if allow {
-            hello?(["allowed": true, "seesTabs": session.consent.seesTabs, "profile": Self.profileName(session)])
+        if allow, arrive(session) {
+            hello?(["allowed": true, "seesTabs": session.consent.seesTabs, "profile": Self.profileName(session),
+                    "space": Self.spaceName(session)])
             began(session)
             pump(session)
         } else {
@@ -996,6 +1041,59 @@ final class AgentControl: ObservableObject {
         session.browser.map { Profiles.shared.profile($0.profileID).name } ?? ""
     }
 
+    /// And its space, for the same check.
+    private static func spaceName(_ session: AgentSession) -> String {
+        session.browser.map(\.space.name) ?? ""
+    }
+
+    /// Let in: the space it asked for, gone to only now, after the check of
+    /// what started it and your Allow. One that isn't there is answered as
+    /// Don't Allow is, after the question, so names can't be tried.
+    private func arrive(_ session: AgentSession) -> Bool {
+        guard session.askedFor != nil else { return true }
+        guard Self.reachable(session), let wanted = session.wanted else { return false }
+        let window = Self.window(at: wanted)
+        if window !== session.browser {
+            session.browser = window
+            watchClosing(session)
+        }
+        return true
+    }
+
+    /// Its window closing ends it.
+    private func watchClosing(_ session: AgentSession) {
+        if let closing = session.closing { NotificationCenter.default.removeObserver(closing) }
+        session.closing = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: session.browser?.window, queue: .main
+        ) { [weak self, weak session] _ in
+            MainActor.assumeIsolated { if let self, let session { self.end(session, "the window closed") } }
+        }
+    }
+
+    /// No space asked for, or the one asked for still there.
+    private static func reachable(_ session: AgentSession) -> Bool {
+        guard session.askedFor != nil else { return true }
+        guard let wanted = session.wanted else { return false }
+        return Spaces.read().contains { $0.id == wanted.id }
+    }
+
+    /// The window at the space an agent asked for, brought in front: one
+    /// showing it already; with profiles in one window, the window in front
+    /// going there, as a click on the space would take it; otherwise a
+    /// window of the space's profile, gone to it.
+    private static func window(at space: Space) -> Browser {
+        if let there = Browsers.all.first(where: { $0.isOpen && $0.regularWindow && $0.spaceID == space.id }) {
+            Browsers.show(there)
+            return there
+        }
+        if let front = Browsers.front, front.isOpen, front.merges {
+            return Browsers.join(space: space.id, from: front)
+        }
+        let window = Browsers.regularWindow(profile: space.profileID, foreground: true)
+        window.enter(space.id)
+        return window
+    }
+
     /// After hello, once the program that started it is known: let in at
     /// once if you said to always allow it and it still is what you said
     /// that to (AgentTrust.match, checked afresh on every connection), or
@@ -1005,10 +1103,14 @@ final class AgentControl: ObservableObject {
         session.consent.hello()
         session.asked = Date()
         session.askedUptime = ProcessInfo.processInfo.systemUptime
-        guard let entry = AgentTrust.match(client: session.client, launcher: session.launcher, passed: passed,
+        // "Always allow" is for a program, not a profile: a space of another
+        // profile than the window's, or one that isn't there, is asked.
+        let sameProfile = session.askedFor == nil || session.wanted.map { $0.profileID == session.browser?.profileID } == true
+        guard sameProfile, let entry = AgentTrust.match(client: session.client, launcher: session.launcher, passed: passed,
                                            among: trust.remembered) else {
             if !trust.requirements(for: session.client).isEmpty {
-                Self.log.notice("\(session.client, privacy: .public) is remembered, but what started it didn't pass: asking")
+                let why = sameProfile ? "what started it didn't pass" : "it asked for a space of another profile"
+                Self.log.notice("\(session.client, privacy: .public) is remembered, but \(why, privacy: .public): asking")
             }
             return
         }
@@ -1020,10 +1122,12 @@ final class AgentControl: ObservableObject {
         seen.path = session.launcher?.path ?? entry.path
         trust.used(seen)
         Self.log.notice("allowed automatically: \(session.client, privacy: .public), started by \(session.launcher?.identifier ?? "", privacy: .public) of team \(session.launcher?.team ?? "", privacy: .public)")
+        _ = arrive(session)
         admitted(session)
         let hello = session.hello
         session.hello = nil
-        hello?(["allowed": true, "seesTabs": session.consent.seesTabs, "remembered": true, "profile": Self.profileName(session)])
+        hello?(["allowed": true, "seesTabs": session.consent.seesTabs, "remembered": true, "profile": Self.profileName(session),
+                "space": Self.spaceName(session)])
         began(session)
         pump(session)
     }
@@ -1107,7 +1211,7 @@ final class AgentControl: ObservableObject {
         case .refused: "refused"
         case .ended: "ended"
         }
-        return ["running": running, "connected": true, "state": state, "client": session.client,
+        return ["running": running, "connected": true, "state": state, "client": session.client, "askedFor": session.askedFor ?? "",
                 "program": session.program, "seesTabs": session.consent.seesTabs, "wantsTabs": session.wantsTabs,
                 "drawn": allowButton?.window != nil && tabsBox?.window != nil,
                 "own": session.own.count, "auto": session.auto, "justAdmitted": session.justAdmitted, "admissions": admissions, "wantsAlways": session.wantsAlways,
@@ -1132,6 +1236,13 @@ final class AgentControl: ObservableObject {
         if verb == "hello" {
             session.greeted = true
             session.client = AgentRules.clientName(request["client"])
+            // A space it asked for: named in the question, asked where you
+            // are, and gone to only once it is let in (arrive).
+            let named = AgentRules.asked(request["space"]), owner = AgentRules.asked(request["profile"])
+            if !named.isEmpty || !owner.isEmpty {
+                session.wanted = AgentRules.space(named: named, profile: owner)
+                session.askedFor = AgentRules.place(session.wanted, named: named, profile: owner)
+            }
             // Never the private window, whose tabs an agent can't use: the
             // regular window you were last in, brought forward for the
             // question it asks there. With Search not in front no window
@@ -1149,11 +1260,7 @@ final class AgentControl: ObservableObject {
                 end(session, "no window")
                 return
             }
-            session.closing = NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification, object: session.browser?.window, queue: .main
-            ) { [weak self, weak session] _ in
-                MainActor.assumeIsolated { if let self, let session { self.end(session, "the window closed") } }
-            }
+            watchClosing(session)
             // Answered when you answer, or when it is found remembered.
             session.hello = answer
             // Who started it, by its signature, away from the main thread
@@ -1714,11 +1821,27 @@ final class AgentControl: ObservableObject {
             // are looking at never takes it from you.
             touch("focus", text) { focused in
                 let web = tab.web
-                if web.window === PageRoom.shared.window { web.window?.makeFirstResponder(web) }
-                guard self.live(session) else { return answer(AgentRefusal(code: "stopped", message: "Stopped in Search").said) }
+                let tookRoom = web.window === PageRoom.shared.window
+                if tookRoom { web.window?.makeFirstResponder(web) }
+                guard self.live(session) else {
+                    if tookRoom {
+                        SecureInput.resign(web)
+                        SecureInput.scheduleRelease()
+                    }
+                    return answer(AgentRefusal(code: "stopped", message: "Stopped in Search").said)
+                }
                 PageHands.type(text, into: web)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    touch("verify", focused["want"] as? String) { finish($0) }
+                    // Checked first, let go after: taking the keys away blurs
+                    // the field, and a page's blur handler could change what
+                    // the check reads.
+                    touch("verify", focused["want"] as? String) { verified in
+                        if tookRoom {
+                            SecureInput.resign(web)
+                            SecureInput.scheduleRelease()
+                        }
+                        finish(verified)
+                    }
                 }
             }
         } else {
