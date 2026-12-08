@@ -444,6 +444,31 @@ if [ -f "Search.provisionprofile" ]; then
   fi
   rm -f "$PROFILE_PLIST"
 fi
+# Fork: a build with an identifier of its own takes a profile of its own,
+# <identifier>.provisionprofile next to this script (git-ignored). With it
+# the app is signed with its application identifier, which the keychain
+# asks for before it keeps what "Always allow" for an agent saves
+# (AgentTrust.swift). Only with a Developer ID certificate, and only when
+# the profile is for exactly this identifier: signed with an identifier
+# the profile doesn't carry, the app would not open.
+FORK_PROFILE="$BUNDLE_ID.provisionprofile"
+if [ "$BUNDLE_ID" != "com.officecommun.search" ] && [ -n "$IDENTITY" ] && [ -f "$FORK_PROFILE" ]; then
+  PROFILE_PLIST="$(mktemp -t fork-profile)"
+  security cms -D -i "$FORK_PROFILE" > "$PROFILE_PLIST"
+  APPID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$PROFILE_PLIST")"
+  TEAM="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.team-identifier' "$PROFILE_PLIST")"
+  rm -f "$PROFILE_PLIST"
+  if [ "$APPID" != "$TEAM.$BUNDLE_ID" ]; then
+    echo "$FORK_PROFILE is for $APPID, not $TEAM.$BUNDLE_ID" >&2
+    exit 1
+  fi
+  cp "$FORK_PROFILE" "$APP/Contents/embedded.provisionprofile"
+  ENTITLEMENTS="build/Fork.entitlements"
+  cp "Search.entitlements" "$ENTITLEMENTS"
+  /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $APPID" "$ENTITLEMENTS"
+  /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $TEAM" "$ENTITLEMENTS"
+  echo "fork: profile embedded, application identifier $APPID"
+fi
 if [ -n "$IDENTITY" ]; then
   codesign --force --deep --timestamp --options runtime \
     --entitlements "$ENTITLEMENTS" \
