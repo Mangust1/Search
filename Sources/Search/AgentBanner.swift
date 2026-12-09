@@ -56,22 +56,40 @@ struct AgentStatus: View {
     @ObservedObject private var agents = AgentControl.shared
 
     var body: some View {
-        if let session = agents.session, session.browser === browser {
-            AgentStatusFace(session: session, style: style, prefs: browser.prefs)
+        // Fork: also in the window on screen while its own is tucked behind it.
+        if let session = agents.session, session.shownBy === browser {
+            AgentStatusFace(session: session, style: style, prefs: browser.prefs, away: session.browser !== browser)
         }
     }
 
     /// The card's height in the column: a row's, and a line more for
     /// "Always allowed".
     static func cardHeight(row: CGFloat, auto: Bool) -> CGFloat { row + (auto ? 12 : 0) }
+
+    /// Fork: a second line too while it works out of sight (where it is).
+    @MainActor static func twoLines(_ session: AgentSession?) -> Bool {
+        guard let session else { return false }
+        return session.auto || session.browser?.tucked == true
+    }
 }
 
 private struct AgentStatusFace: View {
     @ObservedObject var session: AgentSession
     let style: AgentStatus.Style
     @ObservedObject var prefs: Preferences
+    /// Fork: drawn in the window on screen, its own being out of sight.
+    var away = false
     @Environment(\.greys) private var greys
     @State private var hovering = false
+
+    /// Fork: where it works, in place of "Always allowed" while out of sight.
+    private var whereabouts: some View {
+        Text(session.elsewhere)
+            .font(.system(size: 10))
+            .foregroundStyle(Palette.muted.opacity(0.8))
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
 
     var body: some View {
         if session.consent.state == .allowed {
@@ -134,7 +152,7 @@ private struct AgentStatusFace: View {
         }
         .padding(.leading, 10)
         .padding(.trailing, 6)
-        .frame(height: AgentStatus.cardHeight(row: prefs.sideRow, auto: session.auto))
+        .frame(height: AgentStatus.cardHeight(row: prefs.sideRow, auto: session.auto || away))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -157,7 +175,7 @@ private struct AgentStatusFace: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(hovering ? Palette.ink.opacity(0.7) : Palette.muted)
-            if session.auto { always }
+            if away { whereabouts } else if session.auto { always }
         }
     }
 
@@ -169,7 +187,10 @@ private struct AgentStatusFace: View {
                 .font(.system(size: 11, weight: .medium))
                 .lineLimit(1)
                 .foregroundStyle(hovering ? Palette.ink : Palette.ink.opacity(0.75))
-            if session.auto {
+            if away {
+                Text("·").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                whereabouts.frame(maxWidth: 220)
+            } else if session.auto {
                 Text("·").font(.system(size: 11)).foregroundStyle(Palette.muted)
                 always
             }

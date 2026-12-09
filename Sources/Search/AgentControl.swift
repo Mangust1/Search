@@ -495,6 +495,19 @@ final class AgentSession: ObservableObject, Identifiable {
     /// The tab it is working in now, wearing the dot (Tab.agentWorking).
     fileprivate weak var workingOn: Tab?
 
+    /// Fork: the window that shows its card and Stop: its own, or while that
+    /// one is tucked behind another profile's, the one on screen in its place.
+    var shownBy: Browser? { browser.flatMap { $0.tucked ? OneWindow.head(of: $0) ?? $0 : $0 } }
+
+    /// Fork: where it is working, said on the card while its window is out
+    /// of sight: "AI · Example Domain".
+    var elsewhere: String {
+        guard let browser else { return "" }
+        let profile = Profiles.shared.profile(browser.profileID).name
+        let page = workingOn?.title ?? ""
+        return page.isEmpty ? profile : "\(profile) · \(page)"
+    }
+
     /// Why "Always allow" isn't offered, or nil when it is.
     var noAlways: String? {
         guard AgentTrust.shared.usable else { return "this copy of Search has nowhere safe to keep it" }
@@ -1095,6 +1108,18 @@ final class AgentControl: ObservableObject {
             return there
         }
         if let front = Browsers.front, front.isOpen, front.merges {
+            // Fork: a space of another profile is worked in behind the window
+            // you are in. That profile's window goes to the space out of
+            // sight, and yours stays where it is, with the agent's card and
+            // Stop shown in it (AgentStatus, OneWindow.head).
+            if space.profileID != front.profileID {
+                let behind = Browsers.sibling(of: front, in: space.profileID, at: space.id)
+                if behind.prefs.usesSpaces, behind.spaceID != space.id {
+                    behind.quietArrival = (space.id, Date())
+                    behind.enter(space.id)
+                }
+                return behind
+            }
             return Browsers.join(space: space.id, from: front)
         }
         let window = Browsers.regularWindow(profile: space.profileID, foreground: true)
