@@ -240,8 +240,13 @@ struct RememberedAgent: Codable, Equatable, Identifiable {
     /// program that couldn't otherwise be remembered. Never honoured outside
     /// a test run.
     var simulated: Bool?
+    /// Fork: the profile it is always allowed in — the one it worked in when
+    /// "Always allow" was ticked. Let in without asking there only, whichever
+    /// window is in front; any other profile is asked, and remembered on its
+    /// own. One kept before this has none, and lets nobody in.
+    var profile: UUID?
 
-    var id: String { client + "\n" + requirement }
+    var id: String { client + "\n" + requirement + (profile.map { "\n" + $0.uuidString } ?? "") }
 
     /// Remembered for this long after it was granted…
     static let lasts: TimeInterval = 30 * 86_400
@@ -361,11 +366,11 @@ final class AgentTrust: ObservableObject {
     /// Remembered as allowed, from now on: the client by its name, the
     /// program that started it by its signature. Only a launcher that can be.
     @discardableResult
-    func remember(client: String, launcher: AgentLauncher, now: Date = Date()) -> Bool {
+    func remember(client: String, launcher: AgentLauncher, profile: UUID? = nil, now: Date = Date()) -> Bool {
         guard usable, let requirement = launcher.allowlisted else { return false }
         let entry = RememberedAgent(client: client, requirement: requirement, team: launcher.team,
                                     identifier: launcher.identifier, signer: launcher.who, path: launcher.path,
-                                    added: now, used: now)
+                                    added: now, used: now, profile: profile)
         return keep(entry)
     }
 
@@ -452,11 +457,12 @@ final class AgentTrust: ObservableObject {
     /// same name, and the program that started it passing that entry's
     /// requirement (`passed`, from AgentIdentity.examine) and still one that
     /// could be remembered. Nothing read, nothing let in.
-    static func match(client: String, launcher: AgentLauncher?, passed: Set<String>,
+    /// Fork: and remembered for the very profile it is to work in (`profile`).
+    static func match(client: String, launcher: AgentLauncher?, passed: Set<String>, profile: UUID? = nil,
                       among remembered: [RememberedAgent], testing: Bool = Store.testing, now: Date = Date()) -> RememberedAgent? {
         guard let launcher else { return nil }
         return remembered.first { entry in
-            guard entry.client == client, passed.contains(entry.requirement),
+            guard entry.client == client, entry.profile == profile, passed.contains(entry.requirement),
                   entry.suspended != true, !entry.expired(at: now) else { return false }
             if entry.simulated == true { return testing }
             return launcher.unrememberable == nil

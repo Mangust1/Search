@@ -2352,7 +2352,8 @@ private struct RememberedAgents: View {
         ForEach(trust.remembered) { entry in
             Rule()
             SettingRow(icon: "checkmark.shield", title: entry.client,
-                       detail: (entry.suspended == true ? "Asked again since you stopped it" : "Allowed without asking")
+                       detail: (entry.suspended == true ? "Asked again since you stopped it"
+                           : entry.profile.map { "Allowed without asking in profile “\(Profiles.shared.profile($0).name)”" } ?? "Kept before profiles: asked again")
                            + " · signed by \(entry.signer) · last used \(Self.when(entry.used)) · until \(Self.day(entry.expires))",
                        more: entry.path.isEmpty ? nil : "Started by \((entry.path as NSString).lastPathComponent) (\(entry.identifier), team \(entry.team)), last seen at \(entry.path). Let in only while that program still passes its code signature and it calls itself “\(entry.client)”.") {
                 Pill("Forget") { trust.forget(entry.id) }

@@ -1016,8 +1016,9 @@ final class AgentControl: ObservableObject {
             AgentTrust.shared.rememberSimulated(client: session.client, requirement: launcher.requirement)
         }
         if allow, session.wantsAlways, session.noAlways == nil, let launcher = session.launcher,
-           AgentTrust.shared.remember(client: session.client, launcher: launcher) {
-            Self.log.notice("always allowed from now on: \(session.client, privacy: .public), started by \(launcher.identifier, privacy: .public) of team \(launcher.team, privacy: .public)")
+           let profile = Self.profile(of: session),
+           AgentTrust.shared.remember(client: session.client, launcher: launcher, profile: profile) {
+            Self.log.notice("always allowed from now on in profile \(Profiles.shared.profile(profile).name, privacy: .public): \(session.client, privacy: .public), started by \(launcher.identifier, privacy: .public) of team \(launcher.team, privacy: .public)")
         }
         let hello = session.hello
         session.hello = nil
@@ -1039,6 +1040,13 @@ final class AgentControl: ObservableObject {
     /// answer so a client can check it is the one it meant (#1910).
     private static func profileName(_ session: AgentSession) -> String {
         session.browser.map { Profiles.shared.profile($0.profileID).name } ?? ""
+    }
+
+    /// Fork: the profile it is to work in, which "Always allow" is kept for
+    /// (AgentTrust): the asked-for space's, or with none asked for the
+    /// window's. None when the space asked for isn't there.
+    static func profile(of session: AgentSession) -> UUID? {
+        session.askedFor == nil ? session.browser?.profileID : session.wanted?.profileID
     }
 
     /// And its space, for the same check.
@@ -1103,13 +1111,15 @@ final class AgentControl: ObservableObject {
         session.consent.hello()
         session.asked = Date()
         session.askedUptime = ProcessInfo.processInfo.systemUptime
-        // "Always allow" is for a program, not a profile: a space of another
-        // profile than the window's, or one that isn't there, is asked.
-        let sameProfile = session.askedFor == nil || session.wanted.map { $0.profileID == session.browser?.profileID } == true
-        guard sameProfile, let entry = AgentTrust.match(client: session.client, launcher: session.launcher, passed: passed,
-                                           among: trust.remembered) else {
+        // Fork: "Always allow" is for a program in one profile — the one it
+        // is to work in, whichever window is in front. A profile it wasn't
+        // ticked for, or a space that isn't there, is asked.
+        let profile = Self.profile(of: session)
+        guard let profile, let entry = AgentTrust.match(client: session.client, launcher: session.launcher, passed: passed,
+                                           profile: profile, among: trust.remembered) else {
             if !trust.requirements(for: session.client).isEmpty {
-                let why = sameProfile ? "what started it didn't pass" : "it asked for a space of another profile"
+                let known = trust.remembered.contains { $0.client == session.client && $0.profile == profile }
+                let why = known ? "what started it didn't pass" : "not for the profile it asked to work in"
                 Self.log.notice("\(session.client, privacy: .public) is remembered, but \(why, privacy: .public): asking")
             }
             return

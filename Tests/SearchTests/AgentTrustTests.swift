@@ -129,6 +129,29 @@ final class AgentTrustTests: XCTestCase {
 
     // MARK: - what is remembered
 
+    /// Fork: "Always allow" is kept per profile. Let in without asking only
+    /// in the profile it was ticked for; each profile has its own entry, and
+    /// forgetting one leaves the other. One kept without a profile lets
+    /// nobody into a profile.
+    func testAlwaysAllowIsPerProfile() {
+        let trust = AgentTrust(vault: MemoryVault())
+        let ai = UUID(), work = UUID()
+        func match(_ profile: UUID?) -> RememberedAgent? {
+            AgentTrust.match(client: "Claude Code", launcher: Self.signed(), passed: [Self.claude], profile: profile,
+                             among: trust.remembered, testing: false)
+        }
+        XCTAssertTrue(trust.remember(client: "Claude Code", launcher: Self.signed()))
+        XCTAssertNil(match(ai), "one kept without a profile lets nobody into a profile")
+        XCTAssertTrue(trust.remember(client: "Claude Code", launcher: Self.signed(), profile: ai))
+        XCTAssertEqual(match(ai)?.profile, ai)
+        XCTAssertNil(match(work), "another profile is asked")
+        XCTAssertTrue(trust.remember(client: "Claude Code", launcher: Self.signed(), profile: work))
+        XCTAssertEqual(trust.remembered.count, 3, "each profile its own entry")
+        trust.forget(match(ai)!.id)
+        XCTAssertNil(match(ai), "forgotten for that profile")
+        XCTAssertEqual(match(work)?.profile, work, "the other profile's stays")
+    }
+
     func testRememberedIsLetInOnlyWithItsNameAndItsSignature() {
         let trust = AgentTrust(vault: MemoryVault())
         XCTAssertTrue(trust.remember(client: "Claude Code", launcher: Self.signed()))

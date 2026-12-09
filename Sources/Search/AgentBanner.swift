@@ -292,7 +292,7 @@ struct AgentQuestion: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 23)
             } else {
-                Toggle("Always allow \(session.client)", isOn: Binding(
+                Toggle("Always allow \(session.client)" + (AgentControl.profile(of: session).map { " in profile “\(Profiles.shared.profile($0).name)”" } ?? ""), isOn: Binding(
                     get: { session.wantsAlways },
                     set: { _ in AgentControl.shared.toggleAlways(event: NSApp.currentEvent) }))
                     .toggleStyle(.checkbox)
